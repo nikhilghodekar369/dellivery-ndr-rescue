@@ -3,3 +3,4 @@ export * from "./schemas";
 export * from "./pii";
 export * from "./rules";
 export * from "./state-machine";
+export * from "./extractor";

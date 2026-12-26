@@ -1,0 +1,542 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+const extractorPath = "./extractor.ts";
+const rulesPath = "./rules.ts";
+const {
+  OpenAiCompatibleProvider,
+  extractCustomerMessage,
+  extractLocalAddressCandidates,
+  readResponseBodyWithLimit,
+} = (await import(extractorPath)) as typeof import("./extractor");
+const { canTriggerRto } = (await import(rulesPath)) as typeof import("./rules");
+
+import type { LlmProvider, LlmProviderResponse } from "./extractor";
+
+function mockProvider(response: LlmProviderResponse): LlmProvider {
+  return {
+    async completeJson() {
+      return response;
+    },
+  };
+}
+
+describe("extractor two-stage PII + address parsing", () => {
+  it("extracts address candidates locally and masks PII before LLM prompt", async () => {
+    const msg =
+      "Kavya Sharma, please deliver to Flat 302, Shanti Apartments, near SBI ATM, 560038, call +91 9876543210";
+    const candidates = extractLocalAddressCandidates(msg);
+    assert.equal(candidates.pincode, "560038");
+    assert.equal(candidates.landmark, "SBI ATM");
+    assert.ok(candidates.line1?.includes("Flat 302"));
+
+    const out = await extractCustomerMessage(
+      {
+        message: msg,
+        reasonCode: "ADDRESS_ISSUE",
+        knownCustomerNames: ["Kavya Sharma"],
+      },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.95,
+          intent: "address_update",
+          intent_confidence: 0.92,
+          entities: {},
+          entity_confidence: 0.85,
+        }),
+      })
+    );
+
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.equal(out.maskedPromptSent.includes("Kavya"), false);
+    assert.equal(out.maskedPromptSent.includes("9876543210"), false);
+    assert.equal(out.maskedPromptSent.includes("560038"), false);
+    assert.equal(out.entities.pincode, "560038");
+    assert.equal(out.entities.landmark, "SBI ATM");
+    assert.equal(out.proposedAction.type, "address_update");
+  });
+});
+
+describe("extractor languages, intents, and safety", () => {
+  it("supports all 4 languages and flags low language confidence", async () => {
+    for (const lang of ["en", "hinglish", "hi", "ta"] as const) {
+      const out = await extractCustomerMessage(
+        { message: "test", reasonCode: "CUSTOMER_NOT_REACHABLE" },
+        mockProvider({
+          ok: true,
+          rawText: JSON.stringify({
+            language: lang,
+            language_confidence: 0.9,
+            intent: "reattempt",
+            intent_confidence: 0.9,
+            entities: { day_offset: 0, slot: "evening" },
+            entity_confidence: 0.9,
+          }),
+        })
+      );
+      assert.equal(out.ok, true);
+      if (out.ok) assert.equal(out.language, lang);
+    }
+
+    const lowLang = await extractCustomerMessage(
+      { message: "???", reasonCode: "CUSTOMER_NOT_REACHABLE" },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "ta",
+          language_confidence: 0.3,
+          intent: "unclear",
+          intent_confidence: 0.2,
+          entities: {},
+          entity_confidence: 0.1,
+          ambiguous: true,
+        }),
+      })
+    );
+    assert.equal(lowLang.ok, true);
+    if (lowLang.ok) {
+      assert.equal(lowLang.needsLanguageChoice, true);
+      assert.equal(lowLang.needsClarification, true);
+    }
+  });
+
+  it("never infers confirmation from 'yes' without pendingConfirmation context", async () => {
+    const withoutCtx = await extractCustomerMessage(
+      { message: "Yes", reasonCode: "CUSTOMER_NOT_REACHABLE" },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.9,
+          intent: "confirm_yes",
+          intent_confidence: 0.9,
+          entities: {},
+          entity_confidence: 0.9,
+        }),
+      })
+    );
+    assert.equal(withoutCtx.ok, true);
+    if (withoutCtx.ok) {
+      assert.equal(withoutCtx.proposedAction.type, "ask_clarification");
+      assert.equal(withoutCtx.needsClarification, true);
+    }
+
+    const withCtx = await extractCustomerMessage(
+      {
+        message: "Yes",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        pendingConfirmation: {
+          action: "reattempt",
+          entities: { day_offset: 1, slot: "morning" },
+          question: "Confirm tomorrow morning delivery?",
+        },
+      },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.9,
+          intent: "confirm_yes",
+          intent_confidence: 0.95,
+          entities: {},
+          entity_confidence: 0.9,
+        }),
+      })
+    );
+    assert.equal(withCtx.ok, true);
+    if (withCtx.ok) {
+      assert.equal(withCtx.proposedAction.type, "reattempt");
+      assert.equal(withCtx.proposedAction.entities.day_offset, 1);
+      assert.equal(withCtx.proposedAction.entities.slot, "morning");
+    }
+  });
+
+  it("rejects Sunday dates and handles missing slot clarification", async () => {
+    // 2026-12-26 is Saturday IST -> +1 day is Sunday
+    const sat = new Date("2026-12-26T06:00:00Z");
+    const sunday = await extractCustomerMessage(
+      {
+        message: "Kal subah bhej do",
+        reasonCode: "FUTURE_DELIVERY_REQUESTED",
+        now: sat,
+      },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "hinglish",
+          language_confidence: 0.9,
+          intent: "reattempt",
+          intent_confidence: 0.9,
+          entities: { day_offset: 1, slot: "morning" },
+          entity_confidence: 0.9,
+        }),
+      })
+    );
+    assert.equal(sunday.ok, true);
+    if (sunday.ok) {
+      assert.deepEqual(sunday.validationErrors, ["SUNDAY_NOT_ALLOWED"]);
+      assert.equal(sunday.proposedAction.type, "ask_clarification");
+    }
+
+    const missingSlot = await extractCustomerMessage(
+      { message: "Maybe tomorrow", reasonCode: "CUSTOMER_NOT_REACHABLE" },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.9,
+          intent: "reattempt",
+          intent_confidence: 0.6,
+          entities: { day_offset: 1 },
+          entity_confidence: 0.5,
+          ambiguous: true,
+        }),
+      })
+    );
+    assert.equal(missingSlot.ok, true);
+    if (missingSlot.ok) {
+      assert.equal(missingSlot.missingFields.includes("slot"), true);
+      assert.equal(missingSlot.proposedAction.type, "ask_clarification");
+    }
+  });
+
+  it("maps opt_out, off_topic (redirect), and refund_or_discount_request (no_promise)", async () => {
+    const cases = [
+      { intent: "opt_out", expected: "opt_out" },
+      { intent: "off_topic", expected: "redirect" },
+      { intent: "refund_or_discount_request", expected: "no_promise" },
+      { intent: "abuse", expected: "close_politely" },
+      { intent: "prepaid", expected: "prepaid" },
+      { intent: "rto", expected: "rto" },
+    ] as const;
+
+    for (const c of cases) {
+      const out = await extractCustomerMessage(
+        { message: "sample", reasonCode: "COD_NOT_READY" },
+        mockProvider({
+          ok: true,
+          rawText: JSON.stringify({
+            language: "en",
+            language_confidence: 0.9,
+            intent: c.intent,
+            intent_confidence: 0.9,
+            entities: {},
+            entity_confidence: 0.8,
+          }),
+        })
+      );
+      assert.equal(out.ok, true);
+      if (out.ok) assert.equal(out.proposedAction.type, c.expected);
+    }
+  });
+});
+
+describe("extractor error handling & provider safeguards", () => {
+  it("handles malformed JSON, schema failure, timeout, 429, and unavailable provider", async () => {
+    const badJson = await extractCustomerMessage(
+      { message: "hi", reasonCode: "CUSTOMER_REFUSED" },
+      mockProvider({ ok: true, rawText: "not json{" })
+    );
+    assert.equal(badJson.ok, false);
+    if (!badJson.ok) assert.equal(badJson.errorCode, "malformed_output");
+
+    const badSchema = await extractCustomerMessage(
+      { message: "hi", reasonCode: "CUSTOMER_REFUSED" },
+      mockProvider({ ok: true, rawText: JSON.stringify({ foo: "bar" }) })
+    );
+    assert.equal(badSchema.ok, false);
+    if (!badSchema.ok) assert.equal(badSchema.errorCode, "schema_validation_failed");
+
+    for (const code of [
+      "provider_timeout",
+      "rate_limited",
+      "provider_unavailable",
+    ] as const) {
+      const errOut = await extractCustomerMessage(
+        { message: "hi", reasonCode: "CUSTOMER_REFUSED" },
+        mockProvider({ ok: false, errorCode: code })
+      );
+      assert.equal(errOut.ok, false);
+      if (!errOut.ok) assert.equal(errOut.errorCode, code);
+    }
+  });
+
+  it("discards model-invented address fields when local extraction finds none", async () => {
+    const out = await extractCustomerMessage(
+      {
+        message: "Please update my address",
+        reasonCode: "ADDRESS_ISSUE",
+      },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.9,
+          intent: "address_update",
+          intent_confidence: 0.9,
+          entities: {
+            line1: "99 Fake Street",
+            landmark: "Fake Mall",
+            pincode: "999999",
+          },
+          entity_confidence: 0.9,
+        }),
+      })
+    );
+    assert.equal(out.ok, true);
+    if (!out.ok) return;
+    assert.equal(out.entities.line1, null);
+    assert.equal(out.entities.landmark, null);
+    assert.equal(out.entities.pincode, null);
+    assert.equal(out.proposedAction.type, "ask_clarification");
+    assert.equal(out.needsClarification, true);
+  });
+
+  it("omits pendingConfirmation.question from provider prompt and includes IST date anchor & reason guidance", async () => {
+    let capturedSystem = "";
+    let capturedUser = "";
+    await extractCustomerMessage(
+      {
+        message: "Yes",
+        reasonCode: "FUTURE_DELIVERY_REQUESTED",
+        knownCustomerNames: ["Kavya Sharma"],
+        now: new Date("2026-12-26T06:00:00Z"),
+        pendingConfirmation: {
+          action: "reattempt",
+          question:
+            "Confirm delivery for Kavya Sharma at 12 MG Road, Pune, 560038, +91 9876543210?",
+        },
+      },
+      {
+        async completeJson(req) {
+          capturedSystem = req.systemPrompt;
+          capturedUser = req.userPrompt;
+          return {
+            ok: true,
+            rawText: JSON.stringify({
+              language: "en",
+              language_confidence: 0.9,
+              intent: "confirm_yes",
+              intent_confidence: 0.4,
+              entities: {},
+              entity_confidence: 0.5,
+            }),
+          };
+        },
+      }
+    );
+    assert.equal(capturedUser.includes("Kavya"), false);
+    assert.equal(capturedUser.includes("MG Road"), false);
+    assert.equal(capturedUser.includes("Pune"), false);
+    assert.equal(capturedUser.includes("9876543210"), false);
+    assert.equal(capturedUser.includes("560038"), false);
+    assert.equal(capturedUser.includes("2026-12-26"), true);
+    assert.equal(capturedSystem.includes("FUTURE_DELIVERY_REQUESTED"), true);
+  });
+
+  it("rejects low-confidence or ambiguous 'yes' even with pendingConfirmation", async () => {
+    const lowConf = await extractCustomerMessage(
+      {
+        message: "Yes maybe",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        pendingConfirmation: {
+          action: "reattempt",
+          question: "Confirm tomorrow morning?",
+        },
+      },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.9,
+          intent: "confirm_yes",
+          intent_confidence: 0.4,
+          entities: {},
+          entity_confidence: 0.5,
+        }),
+      })
+    );
+    assert.equal(lowConf.ok, true);
+    if (lowConf.ok) {
+      assert.equal(lowConf.proposedAction.type, "ask_clarification");
+    }
+
+    const ambiguousYes = await extractCustomerMessage(
+      {
+        message: "Yes maybe",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        pendingConfirmation: {
+          action: "reattempt",
+          question: "Confirm tomorrow morning?",
+        },
+      },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.9,
+          intent: "confirm_yes",
+          intent_confidence: 0.95,
+          entities: {},
+          entity_confidence: 0.9,
+          ambiguous: true,
+        }),
+      })
+    );
+    assert.equal(ambiguousYes.ok, true);
+    if (ambiguousYes.ok) {
+      assert.equal(ambiguousYes.proposedAction.type, "ask_clarification");
+    }
+  });
+
+  it("cancels reader on oversized response (>64 KB) and fails closed with null body", async () => {
+    let cancelled = false;
+    const bigStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(40 * 1024));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const bigRes = new Response(bigStream, { status: 200 });
+    const result = await readResponseBodyWithLimit(bigRes, 64 * 1024);
+    assert.equal(result, null);
+    assert.equal(cancelled, true);
+
+    const noBodyRes = new Response(null, { status: 200 });
+    assert.equal(await readResponseBodyWithLimit(noBodyRes, 64 * 1024), null);
+  });
+
+  it("enforces downstream canTriggerRto() safety gate without TMS calls", () => {
+    // Ambiguous not_ordered / explicitRefusal=false rejected
+    assert.equal(
+      canTriggerRto({
+        explicitRefusal: false,
+        confirmation: { required: true, confirmed: true },
+      }).valid,
+      false
+    );
+    // Explicit refusal without confirmation rejected
+    assert.equal(
+      canTriggerRto({
+        explicitRefusal: true,
+        confirmation: { required: true, confirmed: false },
+      }).valid,
+      false
+    );
+    // Explicit refusal + confirmation passes
+    assert.equal(
+      canTriggerRto({
+        explicitRefusal: true,
+        confirmation: { required: true, confirmed: true },
+      }).valid,
+      true
+    );
+  });
+
+  it("returns ask_clarification when confirm_yes has missing pending entities or non-confirmable action", async () => {
+    const missingReattempt = await extractCustomerMessage(
+      {
+        message: "Yes",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        pendingConfirmation: {
+          action: "reattempt",
+          entities: { day_offset: 1 },
+          question: "Confirm tomorrow?",
+        },
+      },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.9,
+          intent: "confirm_yes",
+          intent_confidence: 0.95,
+          entities: { day_offset: 2, slot: "evening" },
+          entity_confidence: 0.9,
+        }),
+      })
+    );
+    assert.equal(missingReattempt.ok, true);
+    if (missingReattempt.ok) {
+      assert.equal(missingReattempt.proposedAction.type, "ask_clarification");
+    }
+
+    const missingAddress = await extractCustomerMessage(
+      {
+        message: "Yes",
+        reasonCode: "ADDRESS_ISSUE",
+        pendingConfirmation: {
+          action: "address_update",
+          entities: { line1: "Flat 302" },
+          question: "Confirm address?",
+        },
+      },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.9,
+          intent: "confirm_yes",
+          intent_confidence: 0.95,
+          entities: {},
+          entity_confidence: 0.9,
+        }),
+      })
+    );
+    assert.equal(missingAddress.ok, true);
+    if (missingAddress.ok) {
+      assert.equal(missingAddress.proposedAction.type, "ask_clarification");
+    }
+
+    // Runtime check: opt_out / redirect cannot be activated via confirm_yes
+    for (const forbidden of ["opt_out", "redirect"] as const) {
+      const blocked = await extractCustomerMessage(
+        {
+          message: "Yes",
+          reasonCode: "CUSTOMER_NOT_REACHABLE",
+          pendingConfirmation: {
+            action: forbidden as unknown as "reattempt",
+            question: "Confirm?",
+          },
+        },
+        mockProvider({
+          ok: true,
+          rawText: JSON.stringify({
+            language: "en",
+            language_confidence: 0.9,
+            intent: "confirm_yes",
+            intent_confidence: 0.95,
+            entities: {},
+            entity_confidence: 0.9,
+          }),
+        })
+      );
+      assert.equal(blocked.ok, true);
+      if (blocked.ok) {
+        assert.equal(blocked.proposedAction.type, "ask_clarification");
+      }
+    }
+  });
+
+  it("enforces HTTPS for remote OPENAI_BASE_URL", () => {
+    assert.throws(() => {
+      new OpenAiCompatibleProvider({
+        baseUrl: "http://example.com/v1",
+        apiKey: "test",
+        model: "gpt-test",
+      });
+    });
+    assert.doesNotThrow(() => {
+      new OpenAiCompatibleProvider({
+        baseUrl: "http://localhost:11434/v1",
+        apiKey: "test",
+        model: "local-model",
+      });
+    });
+  });
+});
