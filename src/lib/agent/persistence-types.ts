@@ -53,10 +53,50 @@ export type OperationAction =
 export type OperationStatus =
   | "pending"
   | "in_flight"
+  | "verifying"
+  | "blocked"
   | "succeeded"
   | "failed"
   | "skipped"
+  | "cancelled"
   | "unknown";
+
+export type OperationalDisposition = "none" | "needs_review" | "escalated";
+
+export type AuthorizationStatus =
+  | "active"
+  | "consumed"
+  | "invalidated_before_dispatch"
+  | "expired";
+
+export type OperationVerificationStatus =
+  | "unverified"
+  | "verified"
+  | "inconclusive"
+  | "not_applicable";
+
+export type OperationAttemptOutcome =
+  | "started"
+  | "cancelled_before_dispatch"
+  | "suppressed_before_dispatch"
+  | "accepted"
+  | "rate_limited"
+  | "rejected"
+  | "blocked"
+  | "timeout"
+  | "network_error"
+  | "unknown";
+
+export type OperationAttemptEventType =
+  | "ATTEMPT_STARTED"
+  | "ATTEMPT_CANCELLED_BEFORE_DISPATCH"
+  | "ATTEMPT_SUPPRESSED_BEFORE_DISPATCH"
+  | "ATTEMPT_DISPATCH_INTENT"
+  | "ATTEMPT_RATE_LIMITED"
+  | "ATTEMPT_HTTP_RESULT"
+  | "ATTEMPT_BLOCKED"
+  | "ATTEMPT_UNKNOWN"
+  | "ATTEMPT_COMPLETED";
 
 export type ReminderJobStatus =
   | "pending"
@@ -363,19 +403,93 @@ export interface RefusalEvidenceRecord {
   created_at: string;
 }
 
+export interface ServiceabilityCheckRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  shipment_id: string;
+  pincode: string;
+  serviceable: boolean;
+  checked_at: string;
+  expires_at: string;
+  source_version: string;
+}
+
+export interface ActionAuthorizationSnapshot {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  shipment_id: string;
+  ndr_id: string;
+  action: OperationAction;
+  confirmation_id: string | null;
+  confirmation_generation: number | null;
+  refusal_evidence_id: string | null;
+  serviceability_check_id: string | null;
+  source_event_id: string;
+  initiated_by: "customer" | "agent" | "ops_user";
+  canonical_schema_version: string;
+  normalized_payload_hash: string;
+  conversation_version: number;
+  created_at: string;
+  /** Null ONLY for non-expiring STOP-created opt_out authorizations. */
+  expires_at: string | null;
+  status: AuthorizationStatus;
+}
+
 export interface OperationRecord {
   id: string;
   tenant_id: string;
   conversation_id: string;
+  /** Indexed shipment identity (e.g. AWB) used for shipment-level opt_out uniqueness. */
+  shipment_id?: string;
+  /** Linked immutable authorization snapshot ID. */
+  authorization_id?: string;
   action: OperationAction;
   idempotency_key: string;
+  canonical_schema_version?: string;
+  normalized_payload_hash?: string;
   request_payload_encrypted: string;
+  request_payload_hash?: string;
   status: OperationStatus;
+  disposition?: OperationalDisposition;
+  /** Sticky once set by STOP/HUMAN_TAKEOVER on an already-dispatched non-opt_out op. */
+  suppressed_by_withdrawal?: boolean;
+  /** Immutable once set on the first attempt's dispatch-intent commit. */
+  first_dispatch_intent_at?: string | null;
+  verification_status?: OperationVerificationStatus;
+  verified_at?: string | null;
   tms_verified: boolean;
   attempts: number;
   last_error_code: string | null;
+  next_action_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface OperationAttemptRecord {
+  attempt_id: string;
+  operation_id: string;
+  tenant_id: string;
+  attempt_number: number;
+  lease_token: number;
+  started_at: string;
+  dispatch_intent_at: string | null;
+  completed_at: string | null;
+  http_status: number | null;
+  outcome: OperationAttemptOutcome;
+  error_code: string | null;
+}
+
+export interface OperationAttemptEventRecord {
+  event_id: string;
+  attempt_id: string;
+  operation_id: string;
+  tenant_id: string;
+  event_type: OperationAttemptEventType;
+  http_status: number | null;
+  error_code: string | null;
+  recorded_at: string;
 }
 
 export interface OutboxEventRecord {
@@ -555,7 +669,148 @@ export interface StoreTx {
     status: OperationStatus;
     tmsVerified: boolean;
     errorCode?: string | null;
+    disposition?: OperationalDisposition;
   }): Promise<OperationRecord>;
+  getOperation(
+    tenantId: string,
+    operationId: string
+  ): Promise<OperationRecord | null>;
+  listOperationsForConversation(
+    tenantId: string,
+    conversationId: string
+  ): Promise<OperationRecord[]>;
+  getOutboxForOperation(
+    tenantId: string,
+    operationId: string
+  ): Promise<OutboxEventRecord | null>;
+  createServiceabilityCheck(
+    rec: ServiceabilityCheckRecord
+  ): Promise<ServiceabilityCheckRecord>;
+  getServiceabilityCheck(
+    tenantId: string,
+    checkId: string
+  ): Promise<ServiceabilityCheckRecord | null>;
+  createAuthorizationSnapshot(
+    rec: Omit<ActionAuthorizationSnapshot, "created_at">
+  ): Promise<ActionAuthorizationSnapshot>;
+  getAuthorizationSnapshot(
+    tenantId: string,
+    authorizationId: string
+  ): Promise<ActionAuthorizationSnapshot | null>;
+  /**
+   * Stage 3C-1R atomic operation creation for the four confirmation-based actions
+   * (reattempt, address_update, prepaid, rto).
+   */
+  createConfirmedOperationAtomic(params: {
+    tenantId: string;
+    conversationId: string;
+    authorizationId: string;
+    expectedConversationVersion: number;
+    operationId: string;
+    outboxId: string;
+    timelineEventId: string;
+    idempotencyKey: string;
+    requestPayloadEncrypted: string;
+    requestPayloadHash: string;
+  }): Promise<{
+    authorization: ActionAuthorizationSnapshot;
+    operation: OperationRecord;
+    outbox: OutboxEventRecord;
+    conversation: PersistedConversation;
+  }>;
+  /**
+   * Stage 3C-1R STOP handler for operations: cancels unsent non-opt_out ops,
+   * sets sticky suppressed_by_withdrawal=true on dispatched non-opt_out ops,
+   * and atomically creates/reuses the single shipment-level opt_out operation.
+   */
+  handleStopForOperations(params: {
+    tenantId: string;
+    conversationId: string;
+    stopSourceEventId: string;
+    newAuthorizationId: string;
+    newOperationId: string;
+    newOutboxId: string;
+    newIdempotencyKey: string;
+    emptyPayloadEncrypted: string;
+    emptyPayloadHash: string;
+    timelineEventId: string;
+  }): Promise<{
+    cancelledOperationIds: string[];
+    suppressedOperationIds: string[];
+    optOutOperation: OperationRecord;
+    reusedExistingOptOut: boolean;
+  }>;
+  /**
+   * Stage 3C-1R HUMAN_TAKEOVER handler for operations: cancels unsent non-opt_out ops
+   * and sets sticky suppressed_by_withdrawal=true on dispatched non-opt_out ops.
+   * Never auto-creates an opt_out operation.
+   */
+  handleHumanTakeoverForOperations(params: {
+    tenantId: string;
+    conversationId: string;
+  }): Promise<{
+    cancelledOperationIds: string[];
+    suppressedOperationIds: string[];
+  }>;
+  createOperationAttempt(params: {
+    attemptId: string;
+    startEventId: string;
+    tenantId: string;
+    operationId: string;
+    outboxId: string;
+    claim: LeaseClaim;
+  }): Promise<OperationAttemptRecord>;
+  recordAttemptDispatchIntent(params: {
+    tenantId: string;
+    attemptId: string;
+    outboxId: string;
+    claim: LeaseClaim;
+    eventId: string;
+  }): Promise<{ attempt: OperationAttemptRecord; operation: OperationRecord }>;
+  completeOperationAttempt(params: {
+    tenantId: string;
+    attemptId: string;
+    eventId: string;
+    eventType: OperationAttemptEventType;
+    outcome: OperationAttemptOutcome;
+    httpStatus?: number | null;
+    errorCode?: string | null;
+  }): Promise<OperationAttemptRecord>;
+  listOperationAttempts(
+    tenantId: string,
+    operationId: string
+  ): Promise<OperationAttemptRecord[]>;
+  listOperationAttemptEvents(
+    tenantId: string,
+    operationId: string
+  ): Promise<OperationAttemptEventRecord[]>;
+  /** Confirmed no-mutation 429: both operation & outbox in_flight -> pending. */
+  applyRateLimitDeferral(params: {
+    tenantId: string;
+    operationId: string;
+    attemptId: string;
+    outboxId: string;
+    claim: LeaseClaim;
+    retryAfterIso: string;
+    errorCode?: string | null;
+  }): Promise<boolean>;
+  /** Guarded blocked -> pending & dead_letter -> pending operator recovery. */
+  recoverBlockedOperation(params: {
+    tenantId: string;
+    operationId: string;
+    outboxId: string;
+    optOutStillRequiredAndUnverified?: boolean;
+  }): Promise<{ operation: OperationRecord; outbox: OutboxEventRecord }>;
+  /** Guarded unknown -> pending retry (applies to opt_out too). */
+  retryUnknownOperation(params: {
+    tenantId: string;
+    operationId: string;
+    outboxId: string;
+    notAppliedProven: boolean;
+    idempotencyVerified: boolean;
+    optOutStillRequiredAndUnverified?: boolean;
+    nextRunAtIso?: string;
+  }): Promise<{ operation: OperationRecord; outbox: OutboxEventRecord }>;
   enqueueOutboxEvent(
     evt: Omit<
       OutboxEventRecord,

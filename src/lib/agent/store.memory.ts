@@ -16,12 +16,18 @@ import {
   PersistenceInvariantError,
   TimelinePayloadSchemas,
   evaluateExplicitRefusal,
+  type ActionAuthorizationSnapshot,
   type ConversationStore,
   type InboxClaimCompletionStatus,
   type InboxEventRecord,
   type InsertInboxEventInput,
   type LeaseClaim,
   type MessageRecord,
+  type OperationalDisposition,
+  type OperationAttemptEventRecord,
+  type OperationAttemptEventType,
+  type OperationAttemptOutcome,
+  type OperationAttemptRecord,
   type OperationRecord,
   type OperationStatus,
   type OutboxEventRecord,
@@ -31,6 +37,7 @@ import {
   type RefusalEvidenceRecord,
   type ReminderJobRecord,
   type ReminderJobStatus,
+  type ServiceabilityCheckRecord,
   type StoreTx,
   type TimelineEventRecord,
   type TimelineEventType,
@@ -47,6 +54,10 @@ export class InMemoryConversationStore implements ConversationStore {
   private confirmations = new Map<string, PendingConfirmationRecord>();
   private refusalEvidence = new Map<string, RefusalEvidenceRecord>();
   private operations = new Map<string, OperationRecord>();
+  private authorizations = new Map<string, ActionAuthorizationSnapshot>();
+  private serviceabilityChecks = new Map<string, ServiceabilityCheckRecord>();
+  private operationAttempts = new Map<string, OperationAttemptRecord>();
+  private operationAttemptEvents: OperationAttemptEventRecord[] = [];
   private outbox = new Map<string, OutboxEventRecord>();
   private reminders = new Map<string, ReminderJobRecord>();
   private timeline: TimelineEventRecord[] = [];
@@ -78,6 +89,10 @@ export class InMemoryConversationStore implements ConversationStore {
       confirmations: clone(this.confirmations),
       refusalEvidence: clone(this.refusalEvidence),
       operations: clone(this.operations),
+      authorizations: clone(this.authorizations),
+      serviceabilityChecks: clone(this.serviceabilityChecks),
+      operationAttempts: clone(this.operationAttempts),
+      operationAttemptEvents: clone(this.operationAttemptEvents),
       outbox: clone(this.outbox),
       reminders: clone(this.reminders),
       timeline: clone(this.timeline),
@@ -92,6 +107,10 @@ export class InMemoryConversationStore implements ConversationStore {
       this.confirmations = snap.confirmations;
       this.refusalEvidence = snap.refusalEvidence;
       this.operations = snap.operations;
+      this.authorizations = snap.authorizations;
+      this.serviceabilityChecks = snap.serviceabilityChecks;
+      this.operationAttempts = snap.operationAttempts;
+      this.operationAttemptEvents = snap.operationAttemptEvents;
       this.outbox = snap.outbox;
       this.reminders = snap.reminders;
       this.timeline = snap.timeline;
@@ -123,13 +142,41 @@ export class InMemoryConversationStore implements ConversationStore {
     };
 
     const ALLOWED_OP_TRANSITIONS: Record<OperationStatus, Set<OperationStatus>> = {
-      pending: new Set(["in_flight", "skipped", "failed"]),
-      in_flight: new Set(["succeeded", "failed", "unknown"]),
-      unknown: new Set(["succeeded", "failed", "in_flight"]),
+      pending: new Set(["in_flight", "skipped", "cancelled", "failed"]),
+      in_flight: new Set([
+        "pending",
+        "verifying",
+        "blocked",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "unknown",
+      ]),
+      verifying: new Set(["succeeded", "unknown"]),
+      blocked: new Set(["pending", "cancelled", "unknown"]),
+      unknown: new Set(["succeeded", "pending", "unknown"]),
       succeeded: new Set([]),
       failed: new Set([]),
       skipped: new Set([]),
+      cancelled: new Set([]),
     };
+
+    const TERMINAL_OP_STATUSES = new Set<OperationStatus>([
+      "succeeded",
+      "failed",
+      "skipped",
+      "cancelled",
+    ]);
+
+    const OPT_OUT_ACTIVE_STATUSES = new Set<OperationStatus>([
+      "pending",
+      "in_flight",
+      "verifying",
+      "blocked",
+      "unknown",
+      "succeeded",
+      "skipped",
+    ]);
 
     const ALLOWED_OUTBOX_COMPLETIONS: Record<
       OutboxEventRecord["kind"],
@@ -159,6 +206,175 @@ export class InMemoryConversationStore implements ConversationStore {
       "failed",
       "dead_letter",
     ]);
+
+    const ALLOWED_ATTEMPT_EVENT_OUTCOMES: Record<
+      OperationAttemptEventType,
+      Set<OperationAttemptOutcome>
+    > = {
+      ATTEMPT_STARTED: new Set(["started"]),
+      ATTEMPT_DISPATCH_INTENT: new Set(["started"]),
+      ATTEMPT_CANCELLED_BEFORE_DISPATCH: new Set(["cancelled_before_dispatch"]),
+      ATTEMPT_SUPPRESSED_BEFORE_DISPATCH: new Set(["suppressed_before_dispatch"]),
+      ATTEMPT_RATE_LIMITED: new Set(["rate_limited"]),
+      ATTEMPT_BLOCKED: new Set(["blocked"]),
+      ATTEMPT_UNKNOWN: new Set(["unknown", "timeout", "network_error"]),
+      ATTEMPT_HTTP_RESULT: new Set([
+        "accepted",
+        "rejected",
+        "rate_limited",
+        "blocked",
+        "unknown",
+      ]),
+      ATTEMPT_COMPLETED: new Set([
+        "accepted",
+        "rejected",
+        "blocked",
+        "rate_limited",
+        "timeout",
+        "network_error",
+        "unknown",
+      ]),
+    };
+
+    const assertActiveOutboxClaim = (
+      tenantId: string,
+      operationId: string,
+      outboxId: string,
+      claim: LeaseClaim
+    ): OutboxEventRecord => {
+      const evt = this.outbox.get(outboxId);
+      if (
+        !evt ||
+        evt.tenant_id !== tenantId ||
+        evt.operation_id !== operationId
+      ) {
+        throw new PersistenceInvariantError(
+          "Outbox event not found for tenant/operation"
+        );
+      }
+      if (evt.status !== "in_flight") {
+        throw new PersistenceInvariantError(
+          `Outbox event must be in_flight, got ${evt.status}`
+        );
+      }
+      const nowMs = this.nowFn().getTime();
+      if (
+        evt.lease_owner !== claim.workerId ||
+        evt.lease_token !== claim.leaseToken ||
+        evt.lease_expires_at === null ||
+        Date.parse(evt.lease_expires_at) <= nowMs
+      ) {
+        throw new PersistenceInvariantError(
+          "Stale, mismatched, or expired outbox lease claim"
+        );
+      }
+      return evt;
+    };
+
+    const applyWithdrawalToOperation = (
+      op: OperationRecord,
+      outbox: OutboxEventRecord | undefined,
+      ts: string
+    ): "cancelled" | "suppressed" => {
+      // Locate latest incomplete attempt (outcome === "started" && completed_at === null)
+      let latestIncompleteAttempt: OperationAttemptRecord | undefined;
+      for (const att of this.operationAttempts.values()) {
+        if (
+          att.tenant_id === op.tenant_id &&
+          att.operation_id === op.id &&
+          att.outcome === "started" &&
+          att.completed_at === null
+        ) {
+          if (
+            !latestIncompleteAttempt ||
+            att.attempt_number > latestIncompleteAttempt.attempt_number
+          ) {
+            latestIncompleteAttempt = att;
+          }
+        }
+      }
+
+      if (!op.first_dispatch_intent_at) {
+        if (
+          latestIncompleteAttempt &&
+          latestIncompleteAttempt.dispatch_intent_at === null
+        ) {
+          latestIncompleteAttempt.outcome = "cancelled_before_dispatch";
+          latestIncompleteAttempt.completed_at = ts;
+          latestIncompleteAttempt.error_code = "WITHDRAWN_BEFORE_DISPATCH";
+          this.operationAttemptEvents.push({
+            event_id: `withdrawal:${op.id}:${latestIncompleteAttempt.attempt_id}:ATTEMPT_CANCELLED_BEFORE_DISPATCH`,
+            attempt_id: latestIncompleteAttempt.attempt_id,
+            operation_id: op.id,
+            tenant_id: op.tenant_id,
+            event_type: "ATTEMPT_CANCELLED_BEFORE_DISPATCH",
+            http_status: null,
+            error_code: "WITHDRAWN_BEFORE_DISPATCH",
+            recorded_at: ts,
+          });
+        }
+        op.status = "cancelled";
+        op.updated_at = ts;
+        if (op.authorization_id) {
+          const auth = this.authorizations.get(op.authorization_id);
+          if (auth && auth.tenant_id === op.tenant_id) {
+            auth.status = "invalidated_before_dispatch";
+          }
+        }
+        if (outbox && outbox.status !== "cancelled") {
+          outbox.status = "cancelled";
+          outbox.lease_owner = null;
+          outbox.lease_expires_at = null;
+          outbox.updated_at = ts;
+        }
+        return "cancelled";
+      }
+
+      // Already dispatched: never cancel; suppress further POSTs & route to read-only unknown.
+      if (
+        latestIncompleteAttempt &&
+        latestIncompleteAttempt.dispatch_intent_at === null
+      ) {
+        latestIncompleteAttempt.outcome = "suppressed_before_dispatch";
+        latestIncompleteAttempt.completed_at = ts;
+        latestIncompleteAttempt.error_code = "SUPPRESSED_BY_WITHDRAWAL";
+        this.operationAttemptEvents.push({
+          event_id: `withdrawal:${op.id}:${latestIncompleteAttempt.attempt_id}:ATTEMPT_SUPPRESSED_BEFORE_DISPATCH`,
+          attempt_id: latestIncompleteAttempt.attempt_id,
+          operation_id: op.id,
+          tenant_id: op.tenant_id,
+          event_type: "ATTEMPT_SUPPRESSED_BEFORE_DISPATCH",
+          http_status: null,
+          error_code: "SUPPRESSED_BY_WITHDRAWAL",
+          recorded_at: ts,
+        });
+      }
+      // If latestIncompleteAttempt already has dispatch_intent_at, leave it untouched for reconciliation.
+      op.suppressed_by_withdrawal = true;
+      op.disposition = "needs_review";
+      if (
+        op.status === "pending" ||
+        op.status === "in_flight" ||
+        op.status === "blocked"
+      ) {
+        op.status = "unknown";
+      }
+      op.next_action_at = null;
+      op.updated_at = ts;
+
+      if (
+        outbox &&
+        (outbox.status === "pending" ||
+          outbox.status === "in_flight" ||
+          outbox.status === "dead_letter")
+      ) {
+        outbox.status = "unknown";
+        outbox.lease_owner = null;
+        outbox.lease_expires_at = null;
+        outbox.updated_at = ts;
+      }
+      return "suppressed";
+    };
 
     const assertOpInvariant = (status: OperationStatus, tmsVerified: boolean) => {
       if (status === "succeeded" && !tmsVerified) {
@@ -730,12 +946,14 @@ export class InMemoryConversationStore implements ConversationStore {
         status,
         tmsVerified,
         errorCode,
+        disposition,
       }: {
         tenantId: string;
         operationId: string;
         status: OperationStatus;
         tmsVerified: boolean;
         errorCode?: string | null;
+        disposition?: OperationalDisposition;
       }) => {
         const op = this.operations.get(operationId);
         if (!op || op.tenant_id !== tenantId) {
@@ -750,8 +968,926 @@ export class InMemoryConversationStore implements ConversationStore {
         op.status = status;
         op.tms_verified = tmsVerified;
         op.last_error_code = errorCode ?? null;
+        if (disposition !== undefined) {
+          op.disposition = disposition;
+        }
+        if (status === "succeeded") {
+          op.verification_status = "verified";
+          op.verified_at = nowIso();
+        }
         op.updated_at = nowIso();
         return clone(op);
+      },
+
+      getOperation: async (tenantId, operationId) => {
+        const op = this.operations.get(operationId);
+        if (!op || op.tenant_id !== tenantId) return null;
+        return clone(op);
+      },
+
+      listOperationsForConversation: async (tenantId, conversationId) => {
+        const rows: OperationRecord[] = [];
+        for (const op of this.operations.values()) {
+          if (op.tenant_id === tenantId && op.conversation_id === conversationId) {
+            rows.push(clone(op));
+          }
+        }
+        return rows;
+      },
+
+      getOutboxForOperation: async (tenantId, operationId) => {
+        for (const evt of this.outbox.values()) {
+          if (evt.tenant_id === tenantId && evt.operation_id === operationId) {
+            return clone(evt);
+          }
+        }
+        return null;
+      },
+
+      createServiceabilityCheck: async (rec) => {
+        assertConversationForTenant(rec.tenant_id, rec.conversation_id);
+        assertUniqueId(this.serviceabilityChecks, rec.id, "serviceability_check");
+        this.serviceabilityChecks.set(rec.id, clone(rec));
+        return clone(rec);
+      },
+
+      getServiceabilityCheck: async (tenantId, checkId) => {
+        const rec = this.serviceabilityChecks.get(checkId);
+        if (!rec || rec.tenant_id !== tenantId) return null;
+        return clone(rec);
+      },
+
+      createAuthorizationSnapshot: async (rec) => {
+        assertConversationForTenant(rec.tenant_id, rec.conversation_id);
+        assertUniqueId(this.authorizations, rec.id, "authorization");
+        if (rec.action !== "opt_out" && rec.expires_at === null) {
+          throw new PersistenceInvariantError(
+            "Non-opt_out authorization must specify expires_at"
+          );
+        }
+        const record: ActionAuthorizationSnapshot = {
+          ...clone(rec),
+          created_at: nowIso(),
+        };
+        this.authorizations.set(record.id, record);
+        return clone(record);
+      },
+
+      getAuthorizationSnapshot: async (tenantId, authorizationId) => {
+        const rec = this.authorizations.get(authorizationId);
+        if (!rec || rec.tenant_id !== tenantId) return null;
+        return clone(rec);
+      },
+
+      createConfirmedOperationAtomic: async (params) => {
+        const {
+          tenantId,
+          conversationId,
+          authorizationId,
+          expectedConversationVersion,
+          operationId,
+          outboxId,
+          timelineEventId,
+          idempotencyKey,
+          requestPayloadEncrypted,
+          requestPayloadHash,
+        } = params;
+
+        // 1. Lock & load conversation
+        const conv = this.conversations.get(conversationId);
+        if (!conv || conv.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError(
+            "Referenced conversation does not exist for tenant"
+          );
+        }
+
+        // 2. Load authorization
+        const auth = this.authorizations.get(authorizationId);
+        if (
+          !auth ||
+          auth.tenant_id !== tenantId ||
+          auth.conversation_id !== conversationId
+        ) {
+          throw new PersistenceInvariantError(
+            "Authorization snapshot not found for tenant/conversation"
+          );
+        }
+        if (auth.action === "opt_out") {
+          throw new PersistenceInvariantError(
+            "Use handleStopForOperations() for opt_out operations"
+          );
+        }
+
+        // 3. Strict conversation version check
+        if (
+          expectedConversationVersion !== conv.version ||
+          auth.conversation_version !== expectedConversationVersion
+        ) {
+          throw new ConcurrencyConflictError(
+            "Conversation version mismatch during atomic operation creation"
+          );
+        }
+
+        // 4. Authorization active & unexpired (trusted store clock)
+        if (auth.status !== "active") {
+          throw new ConcurrencyConflictError(
+            `Authorization is not active: ${auth.status}`
+          );
+        }
+        const nowMs = this.nowFn().getTime();
+        if (!auth.expires_at || Date.parse(auth.expires_at) <= nowMs) {
+          auth.status = "expired";
+          throw new PersistenceInvariantError("Authorization snapshot expired");
+        }
+
+        // 5. Conversation state gate (4 confirmation-based actions)
+        if (
+          conv.state === "RESOLVED" ||
+          conv.state === "CLOSED" ||
+          conv.state === "FAILED" ||
+          conv.state === "OPTED_OUT" ||
+          conv.state === "HUMAN_TAKEOVER" ||
+          conv.ai_paused
+        ) {
+          throw new PersistenceInvariantError(
+            `Conversation state ${conv.state} does not permit ${auth.action}`
+          );
+        }
+
+        // 6. Persisted confirmation validation
+        if (!auth.confirmation_id || auth.confirmation_generation === null) {
+          throw new PersistenceInvariantError(
+            "Confirmed action requires confirmation_id and confirmation_generation"
+          );
+        }
+        const conf = this.confirmations.get(auth.confirmation_id);
+        if (
+          !conf ||
+          conf.tenant_id !== tenantId ||
+          conf.conversation_id !== conversationId ||
+          conf.generation !== auth.confirmation_generation ||
+          conf.action !== auth.action
+        ) {
+          throw new PersistenceInvariantError(
+            "Persisted confirmation does not match authorization"
+          );
+        }
+        if (conf.status !== "confirmed") {
+          throw new PersistenceInvariantError(
+            `Confirmation status must be confirmed, got ${conf.status}`
+          );
+        }
+        if (Date.parse(conf.expires_at) <= nowMs) {
+          throw new PersistenceInvariantError("Persisted confirmation expired");
+        }
+
+        // 7. Action-specific evidence validation
+        if (auth.action === "rto") {
+          if (conv.reason_code !== "CUSTOMER_REFUSED") {
+            throw new PersistenceInvariantError(
+              "RTO requires conversation reason_code CUSTOMER_REFUSED"
+            );
+          }
+          if (!auth.refusal_evidence_id) {
+            throw new PersistenceInvariantError(
+              "RTO requires refusal_evidence_id"
+            );
+          }
+          const ev = this.refusalEvidence.get(auth.refusal_evidence_id);
+          if (
+            !ev ||
+            ev.tenant_id !== tenantId ||
+            ev.conversation_id !== conversationId ||
+            ev.confirmation_generation !== auth.confirmation_generation ||
+            ev.status !== "valid" ||
+            !ev.explicit_refusal
+          ) {
+            throw new PersistenceInvariantError(
+              "RTO refusal evidence is missing or invalid"
+            );
+          }
+        }
+
+        if (auth.action === "address_update") {
+          if (!auth.serviceability_check_id) {
+            throw new PersistenceInvariantError(
+              "address_update requires serviceability_check_id"
+            );
+          }
+          const svc = this.serviceabilityChecks.get(auth.serviceability_check_id);
+          if (
+            !svc ||
+            svc.tenant_id !== tenantId ||
+            svc.conversation_id !== conversationId ||
+            svc.shipment_id !== auth.shipment_id ||
+            !svc.serviceable ||
+            Date.parse(svc.expires_at) <= nowMs ||
+            svc.pincode !== conf.entities.pincode
+          ) {
+            throw new PersistenceInvariantError(
+              "Address serviceability check is missing, expired, unserviceable, or mismatched"
+            );
+          }
+        }
+
+        // 8. Tenant-scoped uniqueness constraints
+        for (const existing of this.operations.values()) {
+          if (
+            existing.tenant_id === tenantId &&
+            existing.authorization_id === authorizationId
+          ) {
+            throw new ConcurrencyConflictError(
+              "Duplicate operation for authorization"
+            );
+          }
+          if (
+            existing.tenant_id === tenantId &&
+            existing.idempotency_key === idempotencyKey
+          ) {
+            throw new PersistenceInvariantError("Duplicate idempotency_key");
+          }
+        }
+        assertUniqueId(this.operations, operationId, "operation");
+        assertUniqueId(this.outbox, outboxId, "outbox_event");
+
+        // 9. Atomic consume + create op + enqueue outbox + timeline + version++
+        const ts = nowIso();
+        auth.status = "consumed";
+
+        const opRecord: OperationRecord = {
+          id: operationId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          shipment_id: auth.shipment_id,
+          authorization_id: auth.id,
+          action: auth.action,
+          idempotency_key: idempotencyKey,
+          canonical_schema_version: auth.canonical_schema_version,
+          normalized_payload_hash: auth.normalized_payload_hash,
+          request_payload_encrypted: requestPayloadEncrypted,
+          request_payload_hash: requestPayloadHash,
+          status: "pending",
+          disposition: "none",
+          suppressed_by_withdrawal: false,
+          first_dispatch_intent_at: null,
+          verification_status: "unverified",
+          verified_at: null,
+          tms_verified: false,
+          attempts: 0,
+          last_error_code: null,
+          next_action_at: ts,
+          created_at: ts,
+          updated_at: ts,
+        };
+        this.operations.set(opRecord.id, opRecord);
+
+        const outboxRecord: OutboxEventRecord = {
+          id: outboxId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          kind: "tms_operation",
+          operation_id: opRecord.id,
+          message_id: null,
+          provider_idempotent: true,
+          dispatch_metadata: {},
+          status: "pending",
+          attempts: 0,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_token: 0,
+          lease_expires_at: null,
+          last_error_code: null,
+          next_run_at: ts,
+          created_at: ts,
+          updated_at: ts,
+        };
+        this.outbox.set(outboxRecord.id, outboxRecord);
+
+        const timelineRecord: TimelineEventRecord = {
+          id: timelineEventId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          awb: conv.awb,
+          event_type: "ACTION_PENDING",
+          payload: {
+            action: auth.action,
+            operation_id: opRecord.id,
+            idempotency_key: idempotencyKey,
+          },
+          created_at: ts,
+        };
+        this.timeline.push(timelineRecord);
+
+        conv.version += 1;
+        conv.updated_at = ts;
+
+        return {
+          authorization: clone(auth),
+          operation: clone(opRecord),
+          outbox: clone(outboxRecord),
+          conversation: clone(conv),
+        };
+      },
+
+      handleStopForOperations: async (params) => {
+        const {
+          tenantId,
+          conversationId,
+          stopSourceEventId,
+          newAuthorizationId,
+          newOperationId,
+          newOutboxId,
+          newIdempotencyKey,
+          emptyPayloadEncrypted,
+          emptyPayloadHash,
+          timelineEventId,
+        } = params;
+        const conv = this.conversations.get(conversationId);
+        if (!conv || conv.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError(
+            "Referenced conversation does not exist for tenant"
+          );
+        }
+
+        const ts = nowIso();
+        const cancelledOperationIds: string[] = [];
+        const suppressedOperationIds: string[] = [];
+
+        // Cancel or suppress all non-terminal non-opt_out ops in this conversation
+        for (const op of this.operations.values()) {
+          if (op.tenant_id !== tenantId || op.conversation_id !== conversationId) {
+            continue;
+          }
+          if (op.action === "opt_out" || TERMINAL_OP_STATUSES.has(op.status)) {
+            continue;
+          }
+          const outbox = [...this.outbox.values()].find(
+            (e) => e.tenant_id === tenantId && e.operation_id === op.id
+          );
+          if (applyWithdrawalToOperation(op, outbox, ts) === "cancelled") {
+            cancelledOperationIds.push(op.id);
+          } else {
+            suppressedOperationIds.push(op.id);
+          }
+        }
+
+        // Reuse existing shipment-level opt_out operation if present (incl. skipped/unknown)
+        for (const existing of this.operations.values()) {
+          if (
+            existing.tenant_id === tenantId &&
+            existing.shipment_id === conv.awb &&
+            existing.action === "opt_out" &&
+            OPT_OUT_ACTIVE_STATUSES.has(existing.status)
+          ) {
+            return {
+              cancelledOperationIds,
+              suppressedOperationIds,
+              optOutOperation: clone(existing),
+              reusedExistingOptOut: true,
+            };
+          }
+        }
+
+        // Create non-expiring opt_out authorization and consume atomically
+        assertUniqueId(this.authorizations, newAuthorizationId, "authorization");
+        assertUniqueId(this.operations, newOperationId, "operation");
+        assertUniqueId(this.outbox, newOutboxId, "outbox_event");
+        for (const existing of this.operations.values()) {
+          if (
+            existing.tenant_id === tenantId &&
+            existing.idempotency_key === newIdempotencyKey
+          ) {
+            throw new PersistenceInvariantError("Duplicate idempotency_key");
+          }
+        }
+
+        const optOutAuth: ActionAuthorizationSnapshot = {
+          id: newAuthorizationId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          shipment_id: conv.awb,
+          ndr_id: conv.ndr_id,
+          action: "opt_out",
+          confirmation_id: null,
+          confirmation_generation: null,
+          refusal_evidence_id: null,
+          serviceability_check_id: null,
+          source_event_id: stopSourceEventId,
+          initiated_by: "customer",
+          canonical_schema_version: "tms-payload-v1",
+          normalized_payload_hash: emptyPayloadHash,
+          conversation_version: conv.version,
+          created_at: ts,
+          expires_at: null,
+          status: "consumed",
+        };
+        this.authorizations.set(optOutAuth.id, optOutAuth);
+
+        const optOutOp: OperationRecord = {
+          id: newOperationId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          shipment_id: conv.awb,
+          authorization_id: optOutAuth.id,
+          action: "opt_out",
+          idempotency_key: newIdempotencyKey,
+          canonical_schema_version: "tms-payload-v1",
+          normalized_payload_hash: emptyPayloadHash,
+          request_payload_encrypted: emptyPayloadEncrypted,
+          request_payload_hash: emptyPayloadHash,
+          status: "pending",
+          disposition: "none",
+          suppressed_by_withdrawal: false,
+          first_dispatch_intent_at: null,
+          verification_status: "unverified",
+          verified_at: null,
+          tms_verified: false,
+          attempts: 0,
+          last_error_code: null,
+          next_action_at: ts,
+          created_at: ts,
+          updated_at: ts,
+        };
+        this.operations.set(optOutOp.id, optOutOp);
+
+        const optOutOutbox: OutboxEventRecord = {
+          id: newOutboxId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          kind: "tms_operation",
+          operation_id: optOutOp.id,
+          message_id: null,
+          provider_idempotent: true,
+          dispatch_metadata: {},
+          status: "pending",
+          attempts: 0,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_token: 0,
+          lease_expires_at: null,
+          last_error_code: null,
+          next_run_at: ts,
+          created_at: ts,
+          updated_at: ts,
+        };
+        this.outbox.set(optOutOutbox.id, optOutOutbox);
+
+        this.timeline.push({
+          id: timelineEventId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          awb: conv.awb,
+          event_type: "ACTION_PENDING",
+          payload: {
+            action: "opt_out",
+            operation_id: optOutOp.id,
+            idempotency_key: newIdempotencyKey,
+          },
+          created_at: ts,
+        });
+
+        return {
+          cancelledOperationIds,
+          suppressedOperationIds,
+          optOutOperation: clone(optOutOp),
+          reusedExistingOptOut: false,
+        };
+      },
+
+      handleHumanTakeoverForOperations: async ({ tenantId, conversationId }) => {
+        assertConversationForTenant(tenantId, conversationId);
+        const ts = nowIso();
+        const cancelledOperationIds: string[] = [];
+        const suppressedOperationIds: string[] = [];
+
+        for (const op of this.operations.values()) {
+          if (op.tenant_id !== tenantId || op.conversation_id !== conversationId) {
+            continue;
+          }
+          if (op.action === "opt_out" || TERMINAL_OP_STATUSES.has(op.status)) {
+            continue;
+          }
+          const outbox = [...this.outbox.values()].find(
+            (e) => e.tenant_id === tenantId && e.operation_id === op.id
+          );
+          if (applyWithdrawalToOperation(op, outbox, ts) === "cancelled") {
+            cancelledOperationIds.push(op.id);
+          } else {
+            suppressedOperationIds.push(op.id);
+          }
+        }
+
+        return { cancelledOperationIds, suppressedOperationIds };
+      },
+
+      createOperationAttempt: async ({
+        attemptId,
+        startEventId,
+        tenantId,
+        operationId,
+        outboxId,
+        claim,
+      }) => {
+        const op = this.operations.get(operationId);
+        if (!op || op.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Operation not found for tenant");
+        }
+        if (op.status !== "in_flight") {
+          throw new PersistenceInvariantError(
+            `Operation must be in_flight to start an attempt, got ${op.status}`
+          );
+        }
+        if (op.suppressed_by_withdrawal && op.action !== "opt_out") {
+          throw new PersistenceInvariantError(
+            "Operation is suppressed by withdrawal"
+          );
+        }
+        assertActiveOutboxClaim(tenantId, operationId, outboxId, claim);
+        if (
+          [...this.operationAttempts.values()].some(
+            (existing) =>
+              existing.tenant_id === tenantId &&
+              existing.operation_id === operationId &&
+              existing.lease_token === claim.leaseToken
+          )
+        ) {
+          throw new PersistenceInvariantError(
+            "An operation attempt already exists for this outbox lease"
+          );
+        }
+        assertUniqueId(this.operationAttempts, attemptId, "operation_attempt");
+        if (this.operationAttemptEvents.some((e) => e.event_id === startEventId)) {
+          throw new PersistenceInvariantError(
+            `Duplicate attempt event_id: ${startEventId}`
+          );
+        }
+        const ts = nowIso();
+        op.attempts += 1;
+        op.updated_at = ts;
+
+        const attempt: OperationAttemptRecord = {
+          attempt_id: attemptId,
+          operation_id: operationId,
+          tenant_id: tenantId,
+          attempt_number: op.attempts,
+          lease_token: claim.leaseToken,
+          started_at: ts,
+          dispatch_intent_at: null,
+          completed_at: null,
+          http_status: null,
+          outcome: "started",
+          error_code: null,
+        };
+        this.operationAttempts.set(attempt.attempt_id, attempt);
+        this.operationAttemptEvents.push({
+          event_id: startEventId,
+          attempt_id: attempt.attempt_id,
+          operation_id: operationId,
+          tenant_id: tenantId,
+          event_type: "ATTEMPT_STARTED",
+          http_status: null,
+          error_code: null,
+          recorded_at: ts,
+        });
+        return clone(attempt);
+      },
+
+      recordAttemptDispatchIntent: async ({
+        tenantId,
+        attemptId,
+        outboxId,
+        claim,
+        eventId,
+      }) => {
+        const attempt = this.operationAttempts.get(attemptId);
+        if (!attempt || attempt.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Attempt not found for tenant");
+        }
+        const op = this.operations.get(attempt.operation_id);
+        if (!op || op.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Operation not found for tenant");
+        }
+        assertActiveOutboxClaim(tenantId, op.id, outboxId, claim);
+        if (attempt.lease_token !== claim.leaseToken) {
+          throw new PersistenceInvariantError(
+            "Attempt lease token does not match the active outbox claim"
+          );
+        }
+        if (op.status !== "in_flight") {
+          throw new PersistenceInvariantError(
+            `Operation must be in_flight to record dispatch intent, got ${op.status}`
+          );
+        }
+        if (op.suppressed_by_withdrawal && op.action !== "opt_out") {
+          throw new PersistenceInvariantError(
+            "Operation is suppressed by withdrawal"
+          );
+        }
+        if (attempt.outcome !== "started" || attempt.completed_at !== null) {
+          throw new PersistenceInvariantError(
+            "Dispatch intent requires an incomplete started attempt"
+          );
+        }
+        if (attempt.dispatch_intent_at !== null) {
+          throw new PersistenceInvariantError(
+            "Dispatch intent already recorded for attempt"
+          );
+        }
+        if (this.operationAttemptEvents.some((e) => e.event_id === eventId)) {
+          throw new PersistenceInvariantError(
+            `Duplicate attempt event_id: ${eventId}`
+          );
+        }
+        const ts = nowIso();
+        attempt.dispatch_intent_at = ts;
+        if (!op.first_dispatch_intent_at) {
+          op.first_dispatch_intent_at = ts;
+        }
+        op.updated_at = ts;
+        this.operationAttemptEvents.push({
+          event_id: eventId,
+          attempt_id: attempt.attempt_id,
+          operation_id: op.id,
+          tenant_id: tenantId,
+          event_type: "ATTEMPT_DISPATCH_INTENT",
+          http_status: null,
+          error_code: null,
+          recorded_at: ts,
+        });
+        return { attempt: clone(attempt), operation: clone(op) };
+      },
+
+      completeOperationAttempt: async ({
+        tenantId,
+        attemptId,
+        eventId,
+        eventType,
+        outcome,
+        httpStatus,
+        errorCode,
+      }: {
+        tenantId: string;
+        attemptId: string;
+        eventId: string;
+        eventType: OperationAttemptEventType;
+        outcome: OperationAttemptOutcome;
+        httpStatus?: number | null;
+        errorCode?: string | null;
+      }) => {
+        const attempt = this.operationAttempts.get(attemptId);
+        if (!attempt || attempt.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Attempt not found for tenant");
+        }
+        if (attempt.outcome !== "started" || attempt.completed_at !== null) {
+          throw new PersistenceInvariantError(
+            `Attempt ${attemptId} is already completed (${attempt.outcome}) and immutable`
+          );
+        }
+        const allowedOutcomes = ALLOWED_ATTEMPT_EVENT_OUTCOMES[eventType];
+        if (!allowedOutcomes || !allowedOutcomes.has(outcome)) {
+          throw new PersistenceInvariantError(
+            `Invalid event_type/outcome pair: ${eventType} / ${outcome}`
+          );
+        }
+        if (outcome === "rate_limited") {
+          if (httpStatus !== 429) {
+            throw new PersistenceInvariantError(
+              "A rate_limited attempt must record HTTP status 429"
+            );
+          }
+          if (attempt.dispatch_intent_at === null) {
+            throw new PersistenceInvariantError(
+              "A rate_limited attempt requires a persisted dispatch intent"
+            );
+          }
+        }
+        if (
+          (outcome === "cancelled_before_dispatch" ||
+            outcome === "suppressed_before_dispatch") &&
+          attempt.dispatch_intent_at !== null
+        ) {
+          throw new PersistenceInvariantError(
+            "Cannot mark attempt aborted before dispatch after dispatch_intent_at is set"
+          );
+        }
+        if (this.operationAttemptEvents.some((e) => e.event_id === eventId)) {
+          throw new PersistenceInvariantError(
+            `Duplicate attempt event_id: ${eventId}`
+          );
+        }
+        const ts = nowIso();
+        attempt.outcome = outcome;
+        attempt.http_status = httpStatus ?? null;
+        attempt.error_code = errorCode ?? null;
+        attempt.completed_at = ts;
+        this.operationAttemptEvents.push({
+          event_id: eventId,
+          attempt_id: attempt.attempt_id,
+          operation_id: attempt.operation_id,
+          tenant_id: tenantId,
+          event_type: eventType,
+          http_status: attempt.http_status,
+          error_code: attempt.error_code,
+          recorded_at: ts,
+        });
+        return clone(attempt);
+      },
+
+      listOperationAttempts: async (tenantId, operationId) => {
+        const rows: OperationAttemptRecord[] = [];
+        for (const a of this.operationAttempts.values()) {
+          if (a.tenant_id === tenantId && a.operation_id === operationId) {
+            rows.push(clone(a));
+          }
+        }
+        return rows.sort((a, b) => a.attempt_number - b.attempt_number);
+      },
+
+      listOperationAttemptEvents: async (tenantId, operationId) => {
+        return clone(
+          this.operationAttemptEvents.filter(
+            (e) => e.tenant_id === tenantId && e.operation_id === operationId
+          )
+        );
+      },
+
+      applyRateLimitDeferral: async ({
+        tenantId,
+        operationId,
+        attemptId,
+        outboxId,
+        claim,
+        retryAfterIso,
+        errorCode,
+      }) => {
+        const op = this.operations.get(operationId);
+        const evt = this.outbox.get(outboxId);
+        const attempt = this.operationAttempts.get(attemptId);
+        if (!op || op.tenant_id !== tenantId || !evt || evt.tenant_id !== tenantId) {
+          return false;
+        }
+        if (
+          op.status !== "in_flight" ||
+          evt.status !== "in_flight" ||
+          evt.operation_id !== op.id ||
+          evt.kind !== "tms_operation" ||
+          (op.suppressed_by_withdrawal && op.action !== "opt_out")
+        ) {
+          return false;
+        }
+        const nowMs = this.nowFn().getTime();
+        if (
+          evt.lease_owner !== claim.workerId ||
+          evt.lease_token !== claim.leaseToken ||
+          evt.lease_expires_at === null ||
+          Date.parse(evt.lease_expires_at) <= nowMs
+        ) {
+          return false;
+        }
+
+        // A deferral is valid only for the exact, latest attempt dispatched
+        // under this lease and durably completed as HTTP 429.
+        if (
+          !attempt ||
+          attempt.tenant_id !== tenantId ||
+          attempt.operation_id !== operationId ||
+          attempt.lease_token !== claim.leaseToken ||
+          attempt.attempt_number !== op.attempts ||
+          attempt.dispatch_intent_at === null ||
+          attempt.completed_at === null ||
+          attempt.outcome !== "rate_limited" ||
+          attempt.http_status !== 429 ||
+          !op.first_dispatch_intent_at
+        ) {
+          return false;
+        }
+        const rateLimitAudit = this.operationAttemptEvents.find(
+          (event) =>
+            event.tenant_id === tenantId &&
+            event.operation_id === operationId &&
+            event.attempt_id === attemptId &&
+            (event.event_type === "ATTEMPT_RATE_LIMITED" ||
+              event.event_type === "ATTEMPT_HTTP_RESULT") &&
+            event.http_status === 429
+        );
+        if (!rateLimitAudit) return false;
+
+        const dispatchMs = Date.parse(attempt.dispatch_intent_at);
+        const completedMs = Date.parse(attempt.completed_at);
+        if (
+          !Number.isFinite(dispatchMs) ||
+          !Number.isFinite(completedMs) ||
+          dispatchMs > completedMs ||
+          completedMs > nowMs
+        ) {
+          return false;
+        }
+
+        const ts = new Date(nowMs).toISOString();
+        op.status = "pending";
+        op.next_action_at = retryAfterIso;
+        op.last_error_code = errorCode ?? "HTTP_429_NO_MUTATION";
+        op.updated_at = ts;
+
+        evt.status = "pending";
+        evt.next_run_at = retryAfterIso;
+        evt.lease_owner = null;
+        evt.lease_expires_at = null;
+        evt.last_error_code = errorCode ?? "HTTP_429_NO_MUTATION";
+        evt.updated_at = ts;
+        return true;
+      },
+
+      recoverBlockedOperation: async ({
+        tenantId,
+        operationId,
+        outboxId,
+        optOutStillRequiredAndUnverified,
+      }) => {
+        const op = this.operations.get(operationId);
+        const evt = this.outbox.get(outboxId);
+        if (!op || op.tenant_id !== tenantId || !evt || evt.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Operation or outbox not found");
+        }
+        if (evt.operation_id !== op.id) {
+          throw new PersistenceInvariantError("Outbox does not belong to operation");
+        }
+        if (op.status !== "blocked" || evt.status !== "dead_letter") {
+          throw new PersistenceInvariantError(
+            `Expected blocked/dead_letter, got ${op.status}/${evt.status}`
+          );
+        }
+        if (op.action === "opt_out") {
+          if (!optOutStillRequiredAndUnverified) {
+            throw new PersistenceInvariantError(
+              "opt_out recovery requires still-required and unverified guard"
+            );
+          }
+        } else if (op.suppressed_by_withdrawal) {
+          throw new PersistenceInvariantError(
+            "Cannot recover non-opt_out operation suppressed by withdrawal"
+          );
+        }
+        const ts = nowIso();
+        op.status = "pending";
+        op.updated_at = ts;
+        evt.status = "pending";
+        evt.lease_owner = null;
+        evt.lease_expires_at = null;
+        evt.next_run_at = ts;
+        evt.updated_at = ts;
+        return { operation: clone(op), outbox: clone(evt) };
+      },
+
+      retryUnknownOperation: async ({
+        tenantId,
+        operationId,
+        outboxId,
+        notAppliedProven,
+        idempotencyVerified,
+        optOutStillRequiredAndUnverified,
+        nextRunAtIso,
+      }) => {
+        const op = this.operations.get(operationId);
+        const evt = this.outbox.get(outboxId);
+        if (!op || op.tenant_id !== tenantId || !evt || evt.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Operation or outbox not found");
+        }
+        if (evt.operation_id !== op.id) {
+          throw new PersistenceInvariantError("Outbox does not belong to operation");
+        }
+        if (op.status !== "unknown" || evt.status !== "unknown") {
+          throw new PersistenceInvariantError(
+            `Expected unknown/unknown, got ${op.status}/${evt.status}`
+          );
+        }
+        if (!notAppliedProven || !idempotencyVerified) {
+          throw new PersistenceInvariantError(
+            "Retry from unknown requires proven non-application and verified TMS idempotency"
+          );
+        }
+        if (op.action === "opt_out") {
+          if (!optOutStillRequiredAndUnverified) {
+            throw new PersistenceInvariantError(
+              "opt_out retry from unknown requires still-required and unverified guard"
+            );
+          }
+        } else if (op.suppressed_by_withdrawal) {
+          throw new PersistenceInvariantError(
+            "Cannot retry non-opt_out operation suppressed by withdrawal"
+          );
+        }
+        const ts = nowIso();
+        const runAt = nextRunAtIso ?? ts;
+        op.status = "pending";
+        op.next_action_at = runAt;
+        op.updated_at = ts;
+        evt.status = "pending";
+        evt.lease_owner = null;
+        evt.lease_expires_at = null;
+        evt.next_run_at = runAt;
+        evt.updated_at = ts;
+        return { operation: clone(op), outbox: clone(evt) };
       },
 
       enqueueOutboxEvent: async (evt) => {
@@ -850,6 +1986,23 @@ export class InMemoryConversationStore implements ConversationStore {
 
           if (!isPendingDue && !isExpiredLease) continue;
 
+          // Synchronize linked TMS operation status atomically on claim / reclaim.
+          let linkedOp: OperationRecord | undefined;
+          if (evt.kind === "tms_operation") {
+            if (!evt.operation_id) continue;
+            linkedOp = this.operations.get(evt.operation_id);
+            if (!linkedOp || linkedOp.tenant_id !== tenantId) continue;
+            if (TERMINAL_OP_STATUSES.has(linkedOp.status)) continue;
+            if (
+              linkedOp.suppressed_by_withdrawal &&
+              linkedOp.action !== "opt_out"
+            ) {
+              continue;
+            }
+            if (isPendingDue && linkedOp.status !== "pending") continue;
+            if (isExpiredLease && linkedOp.status !== "in_flight") continue;
+          }
+
           // Never auto-resend an expired non-idempotent outbound message.
           if (
             isExpiredLease &&
@@ -864,11 +2017,24 @@ export class InMemoryConversationStore implements ConversationStore {
           }
 
           if (evt.attempts >= evt.max_attempts) {
+            if (linkedOp) {
+              linkedOp.status = "blocked";
+              linkedOp.disposition = "needs_review";
+              linkedOp.last_error_code = "MAX_ATTEMPTS_EXHAUSTED";
+              linkedOp.next_action_at = null;
+              linkedOp.updated_at = nowStr;
+            }
             evt.status = "dead_letter";
+            evt.last_error_code = "MAX_ATTEMPTS_EXHAUSTED";
             evt.lease_owner = null;
             evt.lease_expires_at = null;
             evt.updated_at = nowStr;
             continue;
+          }
+
+          if (linkedOp && isPendingDue) {
+            linkedOp.status = "in_flight";
+            linkedOp.updated_at = nowStr;
           }
 
           evt.status = "in_flight";
