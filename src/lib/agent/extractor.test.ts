@@ -24,10 +24,11 @@ function mockProvider(response: LlmProviderResponse): LlmProvider {
 describe("extractor two-stage PII + address parsing", () => {
   it("extracts address candidates locally and masks PII before LLM prompt", async () => {
     const msg =
-      "Kavya Sharma, please deliver to Flat 302, Shanti Apartments, near SBI ATM, 560038, call +91 9876543210";
+      "Kavya Sharma, please deliver to Flat 302, Shanti Apartments, near SBI ATM, Bengaluru, 560038, call +91 9876543210";
     const candidates = extractLocalAddressCandidates(msg);
     assert.equal(candidates.pincode, "560038");
     assert.equal(candidates.landmark, "SBI ATM");
+    assert.equal(candidates.city, "Bengaluru");
     assert.ok(candidates.line1?.includes("Flat 302"));
 
     const out = await extractCustomerMessage(
@@ -56,6 +57,7 @@ describe("extractor two-stage PII + address parsing", () => {
     assert.equal(out.maskedPromptSent.includes("560038"), false);
     assert.equal(out.entities.pincode, "560038");
     assert.equal(out.entities.landmark, "SBI ATM");
+    assert.equal(out.entities.city, "Bengaluru");
     assert.equal(out.proposedAction.type, "address_update");
   });
 });
@@ -280,6 +282,7 @@ describe("extractor error handling & provider safeguards", () => {
           entities: {
             line1: "99 Fake Street",
             landmark: "Fake Mall",
+            city: "FakeCity",
             pincode: "999999",
           },
           entity_confidence: 0.9,
@@ -290,6 +293,7 @@ describe("extractor error handling & provider safeguards", () => {
     if (!out.ok) return;
     assert.equal(out.entities.line1, null);
     assert.equal(out.entities.landmark, null);
+    assert.equal(out.entities.city, null);
     assert.equal(out.entities.pincode, null);
     assert.equal(out.proposedAction.type, "ask_clarification");
     assert.equal(out.needsClarification, true);
@@ -521,6 +525,78 @@ describe("extractor error handling & provider safeguards", () => {
         assert.equal(blocked.proposedAction.type, "ask_clarification");
       }
     }
+  });
+
+  it("requires city for address_update and discards model-invented city", async () => {
+    const missingCity = await extractCustomerMessage(
+      {
+        message: "Flat 302, Shanti Apartments, near SBI ATM, 560038",
+        reasonCode: "ADDRESS_ISSUE",
+      },
+      mockProvider({
+        ok: true,
+        rawText: JSON.stringify({
+          language: "en",
+          language_confidence: 0.9,
+          intent: "address_update",
+          intent_confidence: 0.9,
+          entities: { city: "InventedCity" },
+          entity_confidence: 0.9,
+        }),
+      })
+    );
+    assert.equal(missingCity.ok, true);
+    if (missingCity.ok) {
+      assert.equal(missingCity.entities.city, null);
+      assert.equal(missingCity.missingFields.includes("city"), true);
+      assert.equal(missingCity.proposedAction.type, "ask_clarification");
+    }
+  });
+
+  it("handles ambiguous multi-city messages, unrelated city mentions, and landmark+city without comma", () => {
+    assert.equal(
+      extractLocalAddressCandidates("I am currently staying in Pune.").city,
+      null
+    );
+    assert.equal(
+      extractLocalAddressCandidates(
+        "I work in Bengaluru, but delivery is elsewhere."
+      ).city,
+      null
+    );
+    assert.equal(
+      extractLocalAddressCandidates("City: Nashik").city,
+      "Nashik"
+    );
+    assert.equal(
+      extractLocalAddressCandidates(
+        "Delivery address is in Pune, but my old address was Mumbai."
+      ).city,
+      "Pune"
+    );
+    assert.equal(
+      extractLocalAddressCandidates("I recently moved from Pune to Bengaluru.")
+        .city,
+      null
+    );
+    assert.equal(
+      extractLocalAddressCandidates(
+        "My old address was in Mumbai. Deliver to my new address in Nashik."
+      ).city,
+      "Nashik"
+    );
+    assert.equal(
+      extractLocalAddressCandidates(
+        "I am travelling to Delhi, but my delivery address is in Pune."
+      ).city,
+      "Pune"
+    );
+    const noComma = extractLocalAddressCandidates(
+      "Flat 302, Shanti Apartments, near SBI ATM Bengaluru 560038"
+    );
+    assert.equal(noComma.city, "Bengaluru");
+    assert.equal(noComma.landmark, "SBI ATM");
+    assert.equal(noComma.pincode, "560038");
   });
 
   it("enforces HTTPS for remote OPENAI_BASE_URL", () => {

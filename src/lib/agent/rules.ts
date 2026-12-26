@@ -140,6 +140,7 @@ export function validatePincodeFormat(
 export function validateAddressUpdateEligibility(params: {
   line1: string;
   landmark: string;
+  city: string;
   pincode: string;
   serviceable: boolean;
   confirmation: CustomerConfirmation;
@@ -148,6 +149,9 @@ export function validateAddressUpdateEligibility(params: {
   const errors: string[] = [];
   if (params.line1.trim().length === 0) errors.push("MISSING_ADDRESS_LINE");
   if (params.landmark.trim().length === 0) errors.push("MISSING_LANDMARK");
+  if (typeof params.city !== "string" || params.city.trim().length === 0) {
+    errors.push("MISSING_CITY");
+  }
   const pinCheck = validatePincodeFormat(params.pincode, params.now);
   if (!pinCheck.valid) errors.push(...pinCheck.errors);
   if (!params.serviceable) errors.push("PINCODE_UNSERVICEABLE");

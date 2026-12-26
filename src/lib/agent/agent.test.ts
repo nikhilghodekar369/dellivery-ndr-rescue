@@ -217,11 +217,12 @@ describe("agent deterministic rules", () => {
     assert.equal(validateReattemptDate(1, nyeIst).valid, true);
   });
 
-  it("validates address eligibility including required line1 and landmark", () => {
+  it("validates address eligibility including required line1, landmark, and city", () => {
     assert.equal(
       validateAddressUpdateEligibility({
         line1: "",
         landmark: "SBI ATM",
+        city: "Bengaluru",
         pincode: "560038",
         serviceable: true,
         confirmation: { required: true, confirmed: true },
@@ -232,6 +233,7 @@ describe("agent deterministic rules", () => {
       validateAddressUpdateEligibility({
         line1: "Flat 302",
         landmark: "",
+        city: "Bengaluru",
         pincode: "560038",
         serviceable: true,
         confirmation: { required: true, confirmed: true },
@@ -242,6 +244,29 @@ describe("agent deterministic rules", () => {
       validateAddressUpdateEligibility({
         line1: "Flat 302",
         landmark: "SBI ATM",
+        city: undefined as unknown as string,
+        pincode: "560038",
+        serviceable: true,
+        confirmation: { required: true, confirmed: true },
+      }).errors.includes("MISSING_CITY"),
+      true
+    );
+    assert.equal(
+      validateAddressUpdateEligibility({
+        line1: "Flat 302",
+        landmark: "SBI ATM",
+        city: "   ",
+        pincode: "560038",
+        serviceable: true,
+        confirmation: { required: true, confirmed: true },
+      }).errors.includes("MISSING_CITY"),
+      true
+    );
+    assert.equal(
+      validateAddressUpdateEligibility({
+        line1: "Flat 302",
+        landmark: "SBI ATM",
+        city: "Bengaluru",
         pincode: "560038",
         serviceable: false,
         confirmation: { required: true, confirmed: true },
@@ -252,6 +277,7 @@ describe("agent deterministic rules", () => {
       validateAddressUpdateEligibility({
         line1: "Flat 302",
         landmark: "SBI ATM",
+        city: "Bengaluru",
         pincode: "560038",
         serviceable: true,
         confirmation: { required: true, confirmed: true },

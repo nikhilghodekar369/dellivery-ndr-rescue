@@ -72,6 +72,7 @@ export interface ExtractedEntities {
   slot?: DeliverySlot | null;
   line1?: string | null;
   landmark?: string | null;
+  city?: string | null;
   /** Pincode must always be a string (preserving leading zeros / format). */
   pincode?: string | null;
 }

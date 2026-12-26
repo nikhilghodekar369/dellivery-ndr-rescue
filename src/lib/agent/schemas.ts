@@ -79,6 +79,7 @@ export const ExtractedEntitiesSchema = z
     slot: DeliverySlotSchema.nullable().optional(),
     line1: z.string().nullable().optional(),
     landmark: z.string().nullable().optional(),
+    city: z.string().nullable().optional(),
     pincode: PincodeSchema.nullable().optional(),
   })
   .strict();

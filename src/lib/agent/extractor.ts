@@ -56,6 +56,7 @@ const RawLlmOutputSchema = z
         slot: z.enum(["morning", "afternoon", "evening"]).nullable().optional(),
         line1: z.string().nullable().optional(),
         landmark: z.string().nullable().optional(),
+        city: z.string().nullable().optional(),
         pincode: z
           .string()
           .regex(/^\d{6}$/)
@@ -111,6 +112,7 @@ export interface ExtractorInput {
 export interface LocalAddressCandidates {
   line1: string | null;
   landmark: string | null;
+  city: string | null;
   pincode: string | null;
 }
 
@@ -173,6 +175,13 @@ const PINCODE_RE = /\b(\d{6})\b/;
 const LANDMARK_RE = /\b(?:near|opp\.?|opposite|behind|beside)\s+([^,.;\n]{2,50})/i;
 const LINE1_RE =
   /\b((?:flat|house|h\.?\s*no\.?|plot|sector)\s*[^.;\n]{2,60})/i;
+const CITY_NAMES =
+  "bengaluru|bangalore|mumbai|delhi|new delhi|noida|gurgaon|gurugram|pune|hyderabad|chennai|kolkata|ahmedabad|jaipur|lucknow|nashik|nagpur|indore|surat|kochi|coimbatore|chandigarh";
+const CITY_GLOBAL_RE = new RegExp(`\\b(${CITY_NAMES})\\b`, "gi");
+const EXPLICIT_CITY_CONTEXT_RE = new RegExp(
+  `\\b(?:city\\s*[:=-]\\s*|delivery\\s+address\\s+is\\s+in\\s+|deliver\\s+to\\s+(?:my\\s+)?(?:new\\s+)?address\\s+in\\s+|new\\s+address\\s+in\\s+)(${CITY_NAMES})\\b`,
+  "gi"
+);
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -201,18 +210,56 @@ export function extractLocalAddressCandidates(
   const lmMatch = LANDMARK_RE.exec(message);
   const lineMatch = LINE1_RE.exec(message);
 
+  // Conservative city extraction:
+  // 1. Prefer explicit delivery-address context when unambiguous (exactly 1 match).
+  // 2. Otherwise collect all recognised cities; if more than 1 distinct city is
+  //    mentioned, return null rather than guessing the first one.
+  const explicitMatches = [
+    ...message.matchAll(EXPLICIT_CITY_CONTEXT_RE),
+  ].map((m) => m[1].trim());
+  const uniqueExplicit = new Set(explicitMatches.map((c) => c.toLowerCase()));
+
+  let city: string | null = null;
+  if (uniqueExplicit.size === 1) {
+    city = explicitMatches[0];
+  } else if (uniqueExplicit.size === 0 && lineMatch) {
+    // Only extract a city from within the locally identified address segment
+    // (never from unrelated prose elsewhere in the message).
+    const segmentMatches = [...lineMatch[1].matchAll(CITY_GLOBAL_RE)].map((m) =>
+      m[1].trim()
+    );
+    const uniqueSegment = new Set(segmentMatches.map((c) => c.toLowerCase()));
+    if (uniqueSegment.size === 1) {
+      city = segmentMatches[0];
+    }
+  }
+
   let line1: string | null = lineMatch ? lineMatch[1].trim() : null;
   if (line1 && lmMatch) {
     const idx = line1.toLowerCase().indexOf(lmMatch[0].toLowerCase());
+    if (idx > 0) line1 = line1.slice(0, idx).replace(/[,\s]+$/, "").trim();
+  }
+  if (line1 && city) {
+    const idx = line1.toLowerCase().indexOf(city.toLowerCase());
     if (idx > 0) line1 = line1.slice(0, idx).replace(/[,\s]+$/, "").trim();
   }
   if (line1 && pinMatch) {
     line1 = line1.replace(pinMatch[1], "").replace(/[,\s]+$/, "").trim();
   }
 
+  let landmark: string | null = lmMatch ? lmMatch[1].trim() : null;
+  if (landmark && pinMatch) {
+    landmark = landmark.replace(pinMatch[1], "").replace(/[,\s]+$/, "").trim();
+  }
+  if (landmark && city) {
+    const citySuffixRe = new RegExp(`[,\\s]+${escapeRegex(city)}$`, "i");
+    landmark = landmark.replace(citySuffixRe, "").trim();
+  }
+
   return {
     line1: line1 && line1.length > 0 ? line1 : null,
-    landmark: lmMatch ? lmMatch[1].trim() : null,
+    landmark: landmark && landmark.length > 0 ? landmark : null,
+    city,
     pincode: pinMatch ? pinMatch[1] : null,
   };
 }
@@ -420,6 +467,7 @@ function mapIntentToProposedAction(
     case "address_update":
       if (!entities.line1) missingFields.push("line1");
       if (!entities.landmark) missingFields.push("landmark");
+      if (!entities.city) missingFields.push("city");
       if (!entities.pincode) missingFields.push("pincode");
       type = missingFields.length === 0 ? "address_update" : "ask_clarification";
       break;
@@ -466,7 +514,7 @@ function mapIntentToProposedAction(
           pending.action === "reattempt"
             ? pe?.day_offset != null && pe?.slot != null
             : pending.action === "address_update"
-              ? Boolean(pe?.line1 && pe?.landmark && pe?.pincode)
+              ? Boolean(pe?.line1 && pe?.landmark && pe?.city && pe?.pincode)
               : true;
 
         if (hasRequiredPendingEntities) {
@@ -528,7 +576,10 @@ export async function extractCustomerMessage(
     expects_confirmation: Boolean(input.pendingConfirmation),
     masked_message: maskedPromptSent,
     has_local_address_candidate: Boolean(
-      localCandidates.line1 || localCandidates.landmark || localCandidates.pincode
+      localCandidates.line1 ||
+        localCandidates.landmark ||
+        localCandidates.city ||
+        localCandidates.pincode
     ),
   });
 
@@ -580,6 +631,7 @@ export async function extractCustomerMessage(
     slot: (parsed.entities.slot as DeliverySlot | null | undefined) ?? null,
     line1: localCandidates.line1,
     landmark: localCandidates.landmark,
+    city: localCandidates.city,
     pincode: localCandidates.pincode,
   };
 
