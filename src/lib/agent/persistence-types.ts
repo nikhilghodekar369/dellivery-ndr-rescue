@@ -1,0 +1,621 @@
+/**
+ * Stage 3B-2: Persistence contracts for the Dellivery NDR Rescue agent.
+ *
+ * Production deployments must back `ConversationStore` with a transactional
+ * relational database (e.g. PostgreSQL) and a separate long-running worker.
+ * `store.memory.ts` is strictly test-only and provides no crash durability.
+ */
+
+import { z } from "zod";
+
+import { CustomerIntentSchema } from "./schemas";
+import type {
+  ConversationRecord,
+  NdrReasonCode,
+  ProposedActionType,
+  ReminderStatus,
+  SupportedLanguage,
+} from "./types";
+import type { ConfirmableActionType } from "./extractor";
+import type { ExtractedEntities } from "./types";
+
+export type InboxSource = "tms_webhook" | "tms_poll" | "customer_channel";
+export type InboxEventType =
+  | "ndr_event"
+  | "customer_message"
+  | "delivery_receipt";
+
+export type InboxProcessingStatus =
+  | "received"
+  | "processing"
+  | "processed"
+  | "retryable_failure"
+  | "superseded"
+  | "failed";
+
+export type OutboxKind = "outbound_message" | "tms_operation";
+export type OutboxStatus =
+  | "pending"
+  | "in_flight"
+  | "dispatched"
+  | "sent"
+  | "failed"
+  | "unknown"
+  | "cancelled"
+  | "dead_letter";
+
+export type OperationAction =
+  | "reattempt"
+  | "address_update"
+  | "prepaid"
+  | "rto"
+  | "opt_out";
+export type OperationStatus =
+  | "pending"
+  | "in_flight"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "unknown";
+
+export type ReminderJobStatus =
+  | "pending"
+  | "in_flight"
+  | "enqueued"
+  | "sent"
+  | "cancelled"
+  | "unknown"
+  | "failed"
+  | "dead_letter";
+
+export type ConfirmationStatus =
+  | "active"
+  | "confirmed"
+  | "expired"
+  | "invalidated";
+
+export type TimelineEventType =
+  | "NDR_CREATED"
+  | "OUTBOUND_SENT"
+  | "CUSTOMER_MESSAGE"
+  | "EXTRACTION"
+  | "CONFIRMATION_REQUESTED"
+  | "ACTION_PENDING"
+  | "ACTION_SUCCEEDED"
+  | "ACTION_FAILED"
+  | "ACTION_UNKNOWN"
+  | "REMINDER_RESERVED"
+  | "REMINDER_SENT"
+  | "REMINDER_CANCELLED"
+  | "REMINDER_EXHAUSTED"
+  | "OPTED_OUT"
+  | "HUMAN_TAKEOVER"
+  | "HUMAN_RELEASE";
+
+/**
+ * Event-specific strict Zod schemas for timeline_events.payload_json.
+ * Key allowlisting alone is insufficient: values are type- and length-bounded
+ * with no arbitrary nested objects.
+ */
+const safeId = z.string().min(1).max(128);
+const safeKey = z.string().min(1).max(160);
+const safeCode = z.string().min(1).max(64);
+const langEnum = z.enum(["en", "hinglish", "hi", "ta"]);
+const reminderEnum = z.enum(["none", "reserved", "sent", "cancelled"]);
+const actionEnum = z.enum([
+  "reattempt",
+  "address_update",
+  "prepaid",
+  "rto",
+  "opt_out",
+  "close_politely",
+  "redirect",
+  "no_promise",
+  "escalate",
+  "ask_clarification",
+]);
+
+export const TimelinePayloadSchemas: Record<TimelineEventType, z.ZodTypeAny> = {
+  NDR_CREATED: z.object({ reason_code: safeCode }).strict(),
+  OUTBOUND_SENT: z.object({ outbox_id: safeId }).strict(),
+  CUSTOMER_MESSAGE: z.object({ language: langEnum.optional() }).strict(),
+  EXTRACTION: z
+    .object({
+      language: langEnum,
+      intent: CustomerIntentSchema,
+      confidence: z.number().min(0).max(1),
+    })
+    .strict(),
+  CONFIRMATION_REQUESTED: z
+    .object({ action: actionEnum, generation: z.number().int().min(1) })
+    .strict(),
+  ACTION_PENDING: z
+    .object({
+      action: actionEnum,
+      operation_id: safeId,
+      idempotency_key: safeKey,
+    })
+    .strict(),
+  ACTION_SUCCEEDED: z
+    .object({
+      action: actionEnum,
+      operation_id: safeId,
+      idempotency_key: safeKey,
+      tms_verified: z.literal(true),
+    })
+    .strict(),
+  ACTION_FAILED: z
+    .object({
+      action: actionEnum,
+      operation_id: safeId,
+      idempotency_key: safeKey,
+      tms_verified: z.literal(false),
+      error_code: safeCode.optional(),
+    })
+    .strict(),
+  ACTION_UNKNOWN: z
+    .object({
+      action: actionEnum,
+      operation_id: safeId,
+      idempotency_key: safeKey,
+      tms_verified: z.literal(false),
+      error_code: safeCode.optional(),
+    })
+    .strict(),
+  REMINDER_RESERVED: z
+    .object({
+      reminder_count: z.union([z.literal(0), z.literal(1)]),
+      reminder_status: reminderEnum,
+    })
+    .strict(),
+  REMINDER_SENT: z
+    .object({
+      reminder_count: z.literal(1),
+      reminder_status: z.literal("sent"),
+    })
+    .strict(),
+  REMINDER_CANCELLED: z
+    .object({
+      reminder_count: z.union([z.literal(0), z.literal(1)]),
+      reminder_status: z.literal("cancelled"),
+    })
+    .strict(),
+  REMINDER_EXHAUSTED: z
+    .object({
+      reminder_count: z.literal(1),
+      reminder_status: z.literal("sent"),
+      escalate_ops: z.literal(true),
+    })
+    .strict(),
+  OPTED_OUT: z.object({ source: safeCode }).strict(),
+  HUMAN_TAKEOVER: z.object({ previous_state: safeCode }).strict(),
+  HUMAN_RELEASE: z.object({ restored_state: safeCode }).strict(),
+};
+
+export interface PersistedConversation extends ConversationRecord {
+  id: string;
+  tenant_id: string;
+  ndr_id: string;
+  awb: string;
+  brand_id: string;
+  reason_code: NdrReasonCode;
+  version: number;
+  /** Ordering watermark from the latest non-superseded processed inbound message. */
+  last_processed_provider_timestamp?: string | null;
+  last_processed_provider_sequence?: number | null;
+  last_processed_received_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface InboxEventRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string | null;
+  source: InboxSource;
+  event_type: InboxEventType;
+  /** ndr_id for ndr_event, provider message ID for customer_message, receipt ID for delivery_receipt. */
+  canonical_event_id: string;
+  payload_hash: string;
+  event_payload_encrypted: string;
+  received_at: string;
+  processed_at: string | null;
+  /** Optional provider ordering metadata for out-of-order detection. */
+  provider_timestamp?: string | null;
+  provider_sequence?: number | null;
+  /** Durable inbox-processing lifecycle fields. */
+  processing_status: InboxProcessingStatus;
+  processing_owner: string | null;
+  processing_token: number;
+  processing_lease_expires_at: string | null;
+  processing_attempts: number;
+  max_processing_attempts: number;
+  last_error_code: string | null;
+  next_retry_at: string | null;
+}
+
+export type InsertInboxEventInput = Omit<
+  InboxEventRecord,
+  | "processed_at"
+  | "processing_status"
+  | "processing_owner"
+  | "processing_token"
+  | "processing_lease_expires_at"
+  | "processing_attempts"
+  | "max_processing_attempts"
+  | "last_error_code"
+  | "next_retry_at"
+> & {
+  max_processing_attempts?: number;
+};
+
+export type InboxClaimCompletionStatus =
+  | "processed"
+  | "retryable_failure"
+  | "superseded"
+  | "failed";
+
+export interface MessageRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  direction: "inbound" | "outbound";
+  provider_message_id: string;
+  raw_text_encrypted: string;
+  language?: SupportedLanguage;
+  created_at: string;
+}
+
+export interface PendingConfirmationRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  generation: number;
+  action: ConfirmableActionType;
+  entities: ExtractedEntities;
+  question_text: string;
+  status: ConfirmationStatus;
+  created_at: string;
+  expires_at: string;
+}
+
+const EXPLICIT_REFUSAL_PATTERNS = [
+  /\b(?:i\s+)?(?:do\s+not|don'?t)\s+want\s+(?:the\s+|this\s+)?(?:order|delivery|parcel|package)\b/i,
+  /\bcancel\s+(?:the\s+|my\s+|this\s+)?(?:order|delivery)\b/i,
+  /\breturn\s+(?:it|this|the\s+order|to\s+origin|parcel)\b/i,
+  /\brefus(?:e|ing)\s+(?:the\s+)?delivery\b/i,
+  /\bnahi\s+chahiye\b/i,
+  /\b(?:order|parcel)\s+cancel\s+kar\s*(?:do|dijiye)\b/i,
+];
+
+const NEGATED_OR_CONTRADICTORY_REFUSAL_PATTERNS = [
+  /\b(?:do\s+not|don'?t|never|not|didn'?t|won'?t)\s+(?:want\s+to\s+|mean\s+to\s+|actually\s+)?refus(?:e|ing)\b/i,
+  /\b(?:do\s+not|don'?t|never|not|didn'?t|won'?t)\s+(?:want\s+to\s+|mean\s+to\s+)?cancel\b/i,
+  /\b(?:do\s+not|don'?t|never|not|didn'?t|won'?t)\s+(?:want\s+to\s+|mean\s+to\s+)?return\b/i,
+  /\bbut\s+(?:actually\s+)?(?:i\s+)?(?:still\s+)?want\b/i,
+  /\b(?:but|however|though|actually)\b.{0,40}\b(?:deliver|send|ship|reschedule|reattempt|bring|changed\s+my\s+mind|keep\s+it)\b/i,
+  /\bchanged\s+my\s+mind\b/i,
+  /\bsend\s+it\s+anyway\b/i,
+  /\bdeliver\s+(?:it\s+)?(?:anyway|tomorrow|today|later|instead)\b/i,
+];
+
+const QUOTED_TEXT_RE = /["“”‘’'][^"“”‘’']{2,}["“”‘’']/;
+
+const AMBIGUOUS_REFUSAL_PATTERNS = [
+  /\bmaybe\b/i,
+  /\bnot\s+sure\b/i,
+  /\bask\s+(?:my\s+)?(?:brother|sister|family|husband|wife)\b/i,
+  /\bcheck\s+with\b/i,
+  /\blater\b/i,
+];
+
+export const REFUSAL_VALIDATION_RULE_ID = "rto_explicit_refusal_v1";
+
+/**
+ * Deterministic refusal evaluator. Fails closed on questions, quoted text,
+ * negations, contradictions, and ambiguity.
+ */
+export function evaluateExplicitRefusal(text: string): {
+  explicitRefusal: boolean;
+  ruleId: string;
+} {
+  if (text.includes("?")) {
+    return { explicitRefusal: false, ruleId: REFUSAL_VALIDATION_RULE_ID };
+  }
+  if (QUOTED_TEXT_RE.test(text)) {
+    return { explicitRefusal: false, ruleId: REFUSAL_VALIDATION_RULE_ID };
+  }
+  if (NEGATED_OR_CONTRADICTORY_REFUSAL_PATTERNS.some((re) => re.test(text))) {
+    return { explicitRefusal: false, ruleId: REFUSAL_VALIDATION_RULE_ID };
+  }
+  if (AMBIGUOUS_REFUSAL_PATTERNS.some((re) => re.test(text))) {
+    return { explicitRefusal: false, ruleId: REFUSAL_VALIDATION_RULE_ID };
+  }
+  const explicitRefusal = EXPLICIT_REFUSAL_PATTERNS.some((re) => re.test(text));
+  return { explicitRefusal, ruleId: REFUSAL_VALIDATION_RULE_ID };
+}
+
+export interface RecordRefusalEvidenceInput {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  confirmation_generation: number;
+  /** Immutable inbound inbox event; its decrypted payload is evaluated by the store. */
+  source_inbox_event_id: string;
+}
+
+export interface RefusalEvidenceRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  confirmation_generation: number;
+  /** Immutable inbound inbox event proving which customer message established refusal. */
+  source_inbox_event_id: string;
+  /**
+   * Deterministic validation rule identifier/version (never raw text or LLM score).
+   * TRUST BOUNDARY: `recordRefusalEvidence()` decrypts the persisted source inbox
+   * event payload via the store's decryption boundary and runs
+   * `evaluateExplicitRefusal()` internally — callers cannot supply text or booleans.
+   */
+  validation_rule_id: string;
+  explicit_refusal: boolean;
+  status: "valid" | "invalidated";
+  created_at: string;
+}
+
+export interface OperationRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  action: OperationAction;
+  idempotency_key: string;
+  request_payload_encrypted: string;
+  status: OperationStatus;
+  tms_verified: boolean;
+  attempts: number;
+  last_error_code: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OutboxEventRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  kind: OutboxKind;
+  operation_id: string | null;
+  message_id: string | null;
+  provider_idempotent: boolean;
+  dispatch_metadata: Record<string, string | number | boolean>;
+  status: OutboxStatus;
+  attempts: number;
+  max_attempts: number;
+  lease_owner: string | null;
+  lease_token: number;
+  lease_expires_at: string | null;
+  last_error_code: string | null;
+  next_run_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReminderJobRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  job_key: string;
+  outbox_event_id: string | null;
+  status: ReminderJobStatus;
+  attempts: number;
+  max_attempts: number;
+  lease_owner: string | null;
+  lease_token: number;
+  lease_expires_at: string | null;
+  last_error_code: string | null;
+  run_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TimelineEventRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  awb: string;
+  event_type: TimelineEventType;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export class ConcurrencyConflictError extends Error {
+  constructor(message = "Optimistic lock version conflict") {
+    super(message);
+    this.name = "ConcurrencyConflictError";
+  }
+}
+
+export class PersistenceInvariantError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PersistenceInvariantError";
+  }
+}
+
+export class PayloadIntegrityConflictError extends Error {
+  constructor(message = "Duplicate canonical event ID with mismatched payload hash") {
+    super(message);
+    this.name = "PayloadIntegrityConflictError";
+  }
+}
+
+export class ConversationRoutingConflictError extends Error {
+  constructor(message = "Duplicate provider message ID associated with a different conversation") {
+    super(message);
+    this.name = "ConversationRoutingConflictError";
+  }
+}
+
+export interface LeaseClaim {
+  workerId: string;
+  leaseToken: number;
+}
+
+export interface StoreTx {
+  insertInboxEvent(
+    event: InsertInboxEventInput
+  ): Promise<{ inserted: boolean; record: InboxEventRecord }>;
+  claimInboxEvent(params: {
+    tenantId: string;
+    inboxEventId: string;
+    workerId: string;
+    leaseDurationMs: number;
+  }): Promise<InboxEventRecord | null>;
+  renewInboxEventClaim(params: {
+    tenantId: string;
+    inboxEventId: string;
+    claim: LeaseClaim;
+    leaseDurationMs: number;
+  }): Promise<boolean>;
+  completeInboxEventClaim(params: {
+    tenantId: string;
+    inboxEventId: string;
+    claim: LeaseClaim;
+    newStatus: InboxClaimCompletionStatus;
+    errorCode?: string | null;
+    nextRetryAt?: string | null;
+  }): Promise<boolean>;
+  markInboxEventProcessed(params: {
+    tenantId: string;
+    inboxEventId: string;
+  }): Promise<InboxEventRecord>;
+  loadInboxEvent(
+    tenantId: string,
+    inboxEventId: string
+  ): Promise<InboxEventRecord | null>;
+  linkInboxEventToConversation(params: {
+    tenantId: string;
+    inboxEventId: string;
+    conversationId: string;
+  }): Promise<InboxEventRecord>;
+  createConversation(
+    conv: Omit<PersistedConversation, "version" | "created_at" | "updated_at">
+  ): Promise<PersistedConversation>;
+  loadConversation(
+    tenantId: string,
+    conversationId: string
+  ): Promise<PersistedConversation | null>;
+  saveConversation(
+    conv: PersistedConversation,
+    expectedVersion: number
+  ): Promise<PersistedConversation>;
+  appendMessage(
+    msg: Omit<MessageRecord, "created_at">
+  ): Promise<{ inserted: boolean; record: MessageRecord }>;
+  createPendingConfirmation(
+    rec: Omit<PendingConfirmationRecord, "created_at">
+  ): Promise<PendingConfirmationRecord>;
+  getActiveConfirmation(
+    tenantId: string,
+    conversationId: string
+  ): Promise<PendingConfirmationRecord | null>;
+  invalidateActiveConfirmations(
+    tenantId: string,
+    conversationId: string
+  ): Promise<number>;
+  /** Evaluates expiry strictly against the persistence store's trusted clock. */
+  confirmPendingConfirmation(params: {
+    tenantId: string;
+    conversationId: string;
+    generation: number;
+    action: ConfirmableActionType;
+  }): Promise<PendingConfirmationRecord | null>;
+  recordRefusalEvidence(
+    rec: RecordRefusalEvidenceInput
+  ): Promise<RefusalEvidenceRecord>;
+  getValidRefusalEvidence(
+    tenantId: string,
+    conversationId: string,
+    confirmationGeneration: number
+  ): Promise<RefusalEvidenceRecord | null>;
+  invalidateRefusalEvidence(
+    tenantId: string,
+    conversationId: string
+  ): Promise<number>;
+  createOperation(
+    op: Omit<OperationRecord, "created_at" | "updated_at">
+  ): Promise<OperationRecord>;
+  recordOperationAttempt(params: {
+    tenantId: string;
+    operationId: string;
+    errorCode?: string | null;
+  }): Promise<OperationRecord>;
+  updateOperationStatus(params: {
+    tenantId: string;
+    operationId: string;
+    status: OperationStatus;
+    tmsVerified: boolean;
+    errorCode?: string | null;
+  }): Promise<OperationRecord>;
+  enqueueOutboxEvent(
+    evt: Omit<
+      OutboxEventRecord,
+      "attempts" | "lease_owner" | "lease_token" | "lease_expires_at" | "created_at" | "updated_at"
+    >
+  ): Promise<OutboxEventRecord>;
+  claimNextOutboxEvent(params: {
+    tenantId: string;
+    workerId: string;
+    leaseDurationMs: number;
+  }): Promise<OutboxEventRecord | null>;
+  completeOutboxEvent(params: {
+    tenantId: string;
+    outboxId: string;
+    claim: LeaseClaim;
+    newStatus: OutboxStatus;
+    errorCode?: string | null;
+  }): Promise<boolean>;
+  reserveReminderJob(
+    job: Omit<
+      ReminderJobRecord,
+      "outbox_event_id" | "attempts" | "lease_owner" | "lease_token" | "lease_expires_at" | "created_at" | "updated_at"
+    >
+  ): Promise<ReminderJobRecord>;
+  cancelReminderForConversation(
+    tenantId: string,
+    conversationId: string
+  ): Promise<{ cancelledReminderIds: string[]; cancelledOutboxIds: string[] }>;
+  claimNextReminderJob(params: {
+    tenantId: string;
+    workerId: string;
+    leaseDurationMs: number;
+  }): Promise<ReminderJobRecord | null>;
+  completeReminderJob(params: {
+    tenantId: string;
+    reminderId: string;
+    claim: LeaseClaim;
+    newStatus: ReminderJobStatus;
+    errorCode?: string | null;
+  }): Promise<boolean>;
+  linkReminderToOutbox(params: {
+    tenantId: string;
+    reminderId: string;
+    outboxEventId: string;
+  }): Promise<ReminderJobRecord>;
+  appendTimelineEvent(params: {
+    id: string;
+    tenantId: string;
+    conversationId: string;
+    awb: string;
+    eventType: TimelineEventType;
+    payload: Record<string, unknown>;
+  }): Promise<TimelineEventRecord>;
+}
+
+export interface ConversationStore {
+  withTransaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T>;
+}
+
+export type _UnusedTypeChecks = {
+  a: ProposedActionType;
+  b: ReminderStatus;
+};
