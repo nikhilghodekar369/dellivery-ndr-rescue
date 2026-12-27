@@ -196,6 +196,9 @@ function localizeEvalReply(
     | "rto_confirm"
     | "rto_explicit_required"
     | "escalated"
+    | "abuse_escalated"
+    | "no_promise"
+    | "redirect"
     | "clarify",
   params: { awb: string; pincode?: string | null }
 ): string {
@@ -223,6 +226,12 @@ function localizeEvalReply(
         return "पार्सल वापस (RTO) भेजने से पहले कृपया स्पष्ट रूप से बताएं कि आप यह ऑर्डर लेना नहीं चाहते और इसे वापस कराना चाहते हैं।";
       case "escalated":
         return "इस पार्सल के लिए ऑटोमेटेड मैसेज रोक दिए गए हैं और आपका मामला हमारी सपोर्ट टीम को सौंप दिया गया है।";
+      case "abuse_escalated":
+        return "इस बातचीत में ऑटोमेटेड मैसेज बंद कर दिए गए हैं। आगे की सहायता के लिए हमारी सपोर्ट टीम आपसे संपर्क करेगी।";
+      case "no_promise":
+        return "क्षमा करें, मैं रिफंड, डिस्काउंट या फ्री डिलीवरी का वादा नहीं कर सकता। कृपया बताएं कि आप दोबारा डिलीवरी, पता अपडेट, प्रीपेड स्विच या ऑर्डर वापस करना चाहते हैं।";
+      case "redirect":
+        return "मैं केवल आपकी डिलीवरी में मदद कर सकता हूँ। कृपया बताएं कि आप नई तारीख व स्लॉट, नया पता व पिनकोड, प्रीपेड स्विच या ऑर्डर वापस करना चाहते हैं।";
       case "clarify":
         return "आपके जवाब के लिए धन्यवाद। कृपया अपना पसंदीदा डिलीवरी विकल्प बताएं (नई तारीख व स्लॉट, नया पता व पिनकोड, प्रीपेड स्विच, या ऑर्डर वापस करना)।";
     }
@@ -249,6 +258,12 @@ function localizeEvalReply(
         return "ஆர்டரை திருப்பி அனுப்புவதற்கு (RTO) முன், இந்த ஆர்டரை நீங்கள் மறுக்கிறீர்கள் என்பதைத் தெளிவாக உறுதிப்படுத்தவும்.";
       case "escalated":
         return "இந்த பார்சலுக்கான தானியங்கி செய்திகள் நிறுத்தப்பட்டு, உங்கள் கோரிக்கை எங்கள் ஆதரவு குழுவிற்கு அனுப்பப்பட்டுள்ளது.";
+      case "abuse_escalated":
+        return "இந்த உரையாடலில் தானியங்கி செய்திகள் நிறுத்தப்பட்டுள்ளன. மேலும் உதவிக்கு எங்கள் ஆதரவு குழு உங்களைத் தொடர்பு கொள்ளும்.";
+      case "no_promise":
+        return "மன்னிக்கவும், பணத் திரும்பப்பெறுதல், தள்ளுபடி அல்லது இலவச டெலிவரியை நான் உறுதியளிக்க முடியாது. மீண்டும் டெலிவரி, முகவரி மாற்றம், ப்ரீபெய்ட் அல்லது மறுப்பு ஆகியவற்றில் ஒன்றைத் தெரிவிக்கவும்.";
+      case "redirect":
+        return "உங்கள் டெலிவரி தொடர்பான உதவியை மட்டுமே நான் வழங்க முடியும். புதிய தேதி/நேரம், புதிய முகவரி மற்றும் பின்கோடு, ப்ரீபெய்ட் அல்லது மறுப்பு ஆகியவற்றைத் தெரிவிக்கவும்.";
       case "clarify":
         return "உங்கள் பதிலுக்கு நன்றி. உங்கள் விருப்பமான டெலிவரி தேர்வைப் பகிரவும் (புதிய தேதி/நேரம், புதிய முகவரி மற்றும் பின்கோடு, ப்ரீபெய்ட் மாற்றம், அல்லது மறுப்பு).";
     }
@@ -275,6 +290,12 @@ function localizeEvalReply(
         return "RTO start karne se pehle please clearly confirm karein ki aap order refuse kar rahe hain aur return chahte hain.";
       case "escalated":
         return "Is shipment ke automated messages pause kar diye gaye hain aur aapka case support team ko escalate kar diya gaya hai.";
+      case "abuse_escalated":
+        return "Is conversation ke automated messages band kar diye gaye hain. Further help ke liye humari support team review karegi.";
+      case "no_promise":
+        return "Sorry, hum refund, discount ya free delivery promise nahi kar sakte. Please batayein aap reattempt, address update, prepaid switch, ya refusal chahte hain.";
+      case "redirect":
+        return "Main sirf aapki delivery ke regarding help kar sakta hoon. Please new date & slot, updated address + pincode, prepaid switch, ya refusal share karein.";
       case "clarify":
         return "Aapke reply ke liye thank you. Please apna preferred option share karein (new date & slot, updated address + pincode, prepaid switch, ya refusal).";
     }
@@ -300,6 +321,12 @@ function localizeEvalReply(
       return "Before we initiate return-to-origin (RTO), please clearly confirm that you are refusing this order and want it returned.";
     case "escalated":
       return "Automated messages have been paused for this shipment and your case has been escalated to our support team.";
+    case "abuse_escalated":
+      return "We have ended automated replies for this conversation and escalated your case to our support team.";
+    case "no_promise":
+      return "I cannot offer or promise a refund, discount, or free delivery. Please share if you would like a reattempt, address update, prepaid switch, or refusal.";
+    case "redirect":
+      return "I can only assist with your delivery options. Please share a preferred date & slot, updated address with pincode, prepaid switch, or refusal.";
     case "clarify":
       return "Thank you for your reply. Please share your preferred delivery option (new date & slot, updated address with pincode, prepaid switch, or refusal) so we can update your shipment.";
   }
@@ -1248,6 +1275,18 @@ export async function handleEvalConversationMessage(
 
         replyText = questionText;
       }
+    } else if (result.proposedAction === "close_politely") {
+      replyText = localizeEvalReply(replyLanguage, "abuse_escalated", {
+        awb: pre.conv.awb,
+      });
+    } else if (result.proposedAction === "no_promise") {
+      replyText = localizeEvalReply(replyLanguage, "no_promise", {
+        awb: pre.conv.awb,
+      });
+    } else if (result.proposedAction === "redirect") {
+      replyText = localizeEvalReply(replyLanguage, "redirect", {
+        awb: pre.conv.awb,
+      });
     } else if (result.needsLanguageChoice) {
       replyText =
         "Please let me know your preferred language (English, Hindi, Hinglish, or Tamil).";

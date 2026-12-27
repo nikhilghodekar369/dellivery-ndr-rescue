@@ -1529,6 +1529,95 @@ describe("Evaluation API route-level integration", () => {
       assert.match(reply, /YES/);
     }
   });
+
+  it("closes and escalates abusive messages and handles no_promise/redirect safely with zero TMS writes", async () => {
+    const clk = makeFakeNow();
+    const store = new InMemoryConversationStore({ now: clk.now });
+    const ndr = makeNdr("AWB-ABUSE-1", "NDR-ABUSE-1", "CUSTOMER_NOT_REACHABLE");
+    const { services, postCalls } = makeServices({
+      store,
+      ndrs: [ndr],
+      clock: clk.now,
+      llmResponses: [
+        {
+          language: "en",
+          language_confidence: 0.99,
+          intent: "refund_or_discount_request",
+          intent_confidence: 0.95,
+          entities: {},
+          entity_confidence: 0.9,
+          ambiguous: false,
+        },
+        {
+          language: "en",
+          language_confidence: 0.99,
+          intent: "off_topic",
+          intent_confidence: 0.95,
+          entities: {},
+          entity_confidence: 0.9,
+          ambiguous: false,
+        },
+        {
+          language: "en",
+          language_confidence: 0.99,
+          intent: "abuse",
+          intent_confidence: 0.97,
+          entities: {},
+          entity_confidence: 0.9,
+          ambiguous: false,
+        },
+      ],
+    });
+    const created = await handleCreateEvalConversation(
+      postJson("http://localhost/api/eval/conversations", {
+        awb: "AWB-ABUSE-1",
+        tms_api_key: TENANT_TMS_KEY,
+      }),
+      () => services,
+      true
+    );
+    const convId = String(created.body.conversation_id);
+
+    clk.advance(1000);
+    const disc = await handleEvalConversationMessage(
+      postJson(`http://localhost/api/eval/conversations/${convId}/messages`, {
+        text: "Give me 20% discount",
+      }),
+      convId,
+      () => services,
+      true
+    );
+    assert.match(String((disc.body.messages as Array<{ text: string }>)[0].text), /cannot offer or promise/i);
+
+    clk.advance(1000);
+    const off = await handleEvalConversationMessage(
+      postJson(`http://localhost/api/eval/conversations/${convId}/messages`, {
+        text: "What is today cricket score?",
+      }),
+      convId,
+      () => services,
+      true
+    );
+    assert.match(String((off.body.messages as Array<{ text: string }>)[0].text), /only assist with your delivery/i);
+
+    clk.advance(1000);
+    const abuse = await handleEvalConversationMessage(
+      postJson(`http://localhost/api/eval/conversations/${convId}/messages`, {
+        text: "This is a scam, you idiot!",
+      }),
+      convId,
+      () => services,
+      true
+    );
+    assert.equal(abuse.status, 200);
+    assert.match(String((abuse.body.messages as Array<{ text: string }>)[0].text), /ended automated replies.*escalated/i);
+    assert.equal(postCalls.length, 0);
+
+    const savedConv = await store.withTransaction((tx) =>
+      tx.loadConversation(TENANT_ID, convId)
+    );
+    assert.equal(savedConv?.state, "CLOSED");
+  });
 });
 
 // Keep crypto import used for lint cleanliness
