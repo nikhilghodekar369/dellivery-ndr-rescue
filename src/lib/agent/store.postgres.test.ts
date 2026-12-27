@@ -278,4 +278,104 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       );
     });
   });
+
+  it("handles Stage 4B-B2 conversations, optimistic version conflict, and confirmations", async () => {
+    const convRow = {
+      id: "c-1",
+      tenant_id: "t-1",
+      ndr_id: "NDR-1",
+      awb: "AWB-1",
+      brand_id: "b-1",
+      reason_code: "CUSTOMER_NOT_REACHABLE",
+      state: "AWAITING_CUSTOMER",
+      previous_state: null,
+      reminder_count: 0,
+      reminder_status: "none",
+      ai_paused: false,
+      version: 1,
+      last_processed_provider_sequence: null,
+      last_processed_received_at: null,
+      created_at: new Date("2026-12-27T10:00:00.000Z"),
+      updated_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+    const confRow = {
+      id: "conf-1",
+      tenant_id: "t-1",
+      conversation_id: "c-1",
+      generation: 1,
+      action: "reattempt",
+      question_text: "Confirm tomorrow morning?",
+      entities: { day_offset: 1, slot: "morning" },
+      status: "active",
+      expires_at: new Date("2026-12-27T11:00:00.000Z"),
+      created_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+
+    const mock = makeMockPool((sql) => {
+      if (sql.includes("INSERT INTO conversations")) return { rows: [convRow] };
+      if (sql.includes("SELECT * FROM conversations")) return { rows: [convRow] };
+      if (sql.includes("UPDATE conversations")) return { rows: [] }; // simulate version conflict
+      if (sql.includes("INSERT INTO pending_confirmations")) return { rows: [confRow] };
+      if (sql.includes("UPDATE pending_confirmations") && sql.includes("'confirmed'")) {
+        return { rows: [{ ...confRow, status: "confirmed" }] };
+      }
+      if (sql.includes("UPDATE pending_confirmations") && sql.includes("'invalidated'")) {
+        return { rows: [{ id: "conf-1" }] };
+      }
+      if (sql.includes("FROM pending_confirmations")) return { rows: [confRow] };
+      return { rows: [] };
+    });
+
+    const store = new PostgresConversationStore(mock.pool, { retryDelayMs: () => 0 });
+    await store.withTransaction(async (tx) => {
+      const created = await tx.createConversation({
+        id: "c-1",
+        tenant_id: "t-1",
+        ndr_id: "NDR-1",
+        awb: "AWB-1",
+        brand_id: "b-1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+      assert.equal(created.version, 1);
+
+      const loaded = await tx.loadConversation("t-1", "c-1");
+      assert.equal(loaded?.id, "c-1");
+
+      await assert.rejects(
+        () => tx.saveConversation(created, 99),
+        (err: unknown) => err instanceof Error && err.name === "ConcurrencyConflictError"
+      );
+
+      const conf = await tx.createPendingConfirmation({
+        id: "conf-1",
+        tenant_id: "t-1",
+        conversation_id: "c-1",
+        generation: 1,
+        action: "reattempt",
+        question_text: "Confirm tomorrow morning?",
+        entities: { day_offset: 1, slot: "morning" },
+        status: "active",
+        expires_at: "2026-12-27T11:00:00.000Z",
+      });
+      assert.equal(conf.status, "active");
+
+      const active = await tx.getActiveConfirmation("t-1", "c-1");
+      assert.equal(active?.id, "conf-1");
+
+      const confirmed = await tx.confirmPendingConfirmation({
+        tenantId: "t-1",
+        conversationId: "c-1",
+        generation: 1,
+        action: "reattempt",
+      });
+      assert.equal(confirmed?.status, "confirmed");
+
+      const invalidated = await tx.invalidateActiveConfirmations("t-1", "c-1");
+      assert.equal(invalidated, 1);
+    });
+  });
 });

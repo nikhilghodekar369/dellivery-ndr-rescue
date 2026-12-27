@@ -16,11 +16,16 @@
  */
 
 import type { Pool, PoolClient, QueryResultRow } from "pg";
+import type { ConfirmableActionType } from "./extractor";
 import {
+  ConcurrencyConflictError,
   PersistenceInvariantError,
   PROVIDER_ACCOUNT_ID_RE,
   PROVIDER_NAME_RE,
+  type ConfirmationStatus,
   type ConversationStore,
+  type PendingConfirmationRecord,
+  type PersistedConversation,
   type ProviderAccountBindingRecord,
   type StoreTx,
 } from "./persistence-types";
@@ -54,6 +59,77 @@ function toIso(value: Date | string): string {
 
 function toIsoOrNull(value: Date | string | null): string | null {
   return value === null ? null : toIso(value);
+}
+
+interface ConversationRow extends QueryResultRow {
+  id: string;
+  tenant_id: string;
+  ndr_id: string;
+  awb: string;
+  brand_id: string;
+  reason_code: PersistedConversation["reason_code"];
+  state: PersistedConversation["state"];
+  previous_state: PersistedConversation["previous_state"];
+  reminder_count: number;
+  reminder_status: PersistedConversation["reminder_status"];
+  ai_paused: boolean;
+  version: number;
+  last_processed_provider_sequence: string | number | null;
+  last_processed_received_at: Date | string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+interface ConfirmationRow extends QueryResultRow {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  generation: number;
+  action: ConfirmableActionType;
+  question_text: string;
+  entities: Record<string, unknown>;
+  status: ConfirmationStatus;
+  expires_at: Date | string;
+  created_at: Date | string;
+}
+
+function mapConversation(row: ConversationRow): PersistedConversation {
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    ndr_id: row.ndr_id,
+    awb: row.awb,
+    brand_id: row.brand_id,
+    reason_code: row.reason_code,
+    state: row.state,
+    previous_state: row.previous_state ?? undefined,
+    reminder_count: row.reminder_count === 1 ? 1 : 0,
+    reminder_status: row.reminder_status,
+    ai_paused: row.ai_paused,
+    version: row.version,
+    last_processed_provider_sequence:
+      row.last_processed_provider_sequence === null
+        ? null
+        : Number(row.last_processed_provider_sequence),
+    last_processed_received_at: toIsoOrNull(row.last_processed_received_at),
+    created_at: toIso(row.created_at),
+    updated_at: toIso(row.updated_at),
+  };
+}
+
+function mapConfirmation(row: ConfirmationRow): PendingConfirmationRecord {
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    conversation_id: row.conversation_id,
+    generation: row.generation,
+    action: row.action,
+    question_text: row.question_text,
+    entities: row.entities,
+    status: row.status,
+    expires_at: toIso(row.expires_at),
+    created_at: toIso(row.created_at),
+  };
 }
 
 function mapBindingMeta(
@@ -313,7 +389,186 @@ export class PostgresConversationStore implements ConversationStore {
       },
 
       // ---------------------------------------------------------------------
-      // Remaining StoreTx methods — implemented in Stages 4B-B2 .. 4B-C
+      // Stage 4B-B2: Conversations (slot 2) & Confirmations (slot 8)
+      // ---------------------------------------------------------------------
+      createConversation: async (conv) => {
+        try {
+          const res = await client.query<ConversationRow>(
+            `INSERT INTO conversations (
+               id, tenant_id, ndr_id, awb, brand_id, reason_code, state, previous_state,
+               reminder_count, reminder_status, ai_paused, version,
+               last_processed_provider_sequence, last_processed_received_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,$12,$13)
+             RETURNING *`,
+            [
+              conv.id,
+              conv.tenant_id,
+              conv.ndr_id,
+              conv.awb,
+              conv.brand_id,
+              conv.reason_code,
+              conv.state,
+              conv.previous_state ?? null,
+              conv.reminder_count,
+              conv.reminder_status,
+              conv.ai_paused,
+              conv.last_processed_provider_sequence ?? null,
+              conv.last_processed_received_at ?? null,
+            ]
+          );
+          return mapConversation(res.rows[0]);
+        } catch (err) {
+          if (getPgErrorCode(err) === "23505") {
+            throw new PersistenceInvariantError("Duplicate conversation id or (tenant_id, ndr_id)");
+          }
+          if (getPgErrorCode(err) === "23503") {
+            throw new PersistenceInvariantError("Tenant does not exist");
+          }
+          throw err;
+        }
+      },
+
+      loadConversation: async (tenantId, conversationId) => {
+        const res = await client.query<ConversationRow>(
+          `SELECT * FROM conversations WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, conversationId]
+        );
+        return res.rows[0] ? mapConversation(res.rows[0]) : null;
+      },
+
+      saveConversation: async (conv, expectedVersion) => {
+        const res = await client.query<ConversationRow>(
+          `UPDATE conversations
+           SET state = $3,
+               previous_state = $4,
+               reminder_count = $5,
+               reminder_status = $6,
+               ai_paused = $7,
+               version = version + 1,
+               last_processed_provider_sequence = $8,
+               last_processed_received_at = $9,
+               updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 AND version = $10
+           RETURNING *`,
+          [
+            conv.tenant_id,
+            conv.id,
+            conv.state,
+            conv.previous_state ?? null,
+            conv.reminder_count,
+            conv.reminder_status,
+            conv.ai_paused,
+            conv.last_processed_provider_sequence ?? null,
+            conv.last_processed_received_at ?? null,
+            expectedVersion,
+          ]
+        );
+        if (!res.rows[0]) {
+          throw new ConcurrencyConflictError(
+            `Conversation ${conv.id} version conflict (expected ${expectedVersion})`
+          );
+        }
+        return mapConversation(res.rows[0]);
+      },
+
+      createPendingConfirmation: async (rec) => {
+        try {
+          const res = await client.query<ConfirmationRow>(
+            `INSERT INTO pending_confirmations (
+               id, tenant_id, conversation_id, generation, action, question_text,
+               entities, status, expires_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9)
+             RETURNING *`,
+            [
+              rec.id,
+              rec.tenant_id,
+              rec.conversation_id,
+              rec.generation,
+              rec.action,
+              rec.question_text,
+              JSON.stringify(rec.entities),
+              rec.status,
+              rec.expires_at,
+            ]
+          );
+          return mapConfirmation(res.rows[0]);
+        } catch (err) {
+          if (getPgErrorCode(err) === "23505") {
+            throw new PersistenceInvariantError(
+              "Active confirmation already exists or duplicate confirmation id"
+            );
+          }
+          if (getPgErrorCode(err) === "23503") {
+            throw new PersistenceInvariantError("Conversation does not exist for tenant");
+          }
+          throw err;
+        }
+      },
+
+      getActiveConfirmation: async (tenantId, conversationId) => {
+        const res = await client.query<ConfirmationRow>(
+          `SELECT * FROM pending_confirmations
+           WHERE tenant_id = $1
+             AND conversation_id = $2
+             AND status = 'active'
+             AND expires_at > clock_timestamp()
+           LIMIT 1`,
+          [tenantId, conversationId]
+        );
+        return res.rows[0] ? mapConfirmation(res.rows[0]) : null;
+      },
+
+      getConfirmationByIdAndGeneration: async ({
+        tenantId,
+        conversationId,
+        confirmationId,
+        generation,
+      }) => {
+        const res = await client.query<ConfirmationRow>(
+          `SELECT * FROM pending_confirmations
+           WHERE tenant_id = $1
+             AND conversation_id = $2
+             AND id = $3
+             AND generation = $4`,
+          [tenantId, conversationId, confirmationId, generation]
+        );
+        return res.rows[0] ? mapConfirmation(res.rows[0]) : null;
+      },
+
+      invalidateActiveConfirmations: async (tenantId, conversationId) => {
+        const res = await client.query<{ id: string }>(
+          `UPDATE pending_confirmations
+           SET status = 'invalidated'
+           WHERE tenant_id = $1 AND conversation_id = $2 AND status = 'active'
+           RETURNING id`,
+          [tenantId, conversationId]
+        );
+        return res.rows.length;
+      },
+
+      confirmPendingConfirmation: async ({
+        tenantId,
+        conversationId,
+        generation,
+        action,
+      }) => {
+        const res = await client.query<ConfirmationRow>(
+          `UPDATE pending_confirmations
+           SET status = 'confirmed'
+           WHERE tenant_id = $1
+             AND conversation_id = $2
+             AND generation = $3
+             AND action = $4
+             AND status = 'active'
+             AND expires_at > clock_timestamp()
+           RETURNING *`,
+          [tenantId, conversationId, generation, action]
+        );
+        return res.rows[0] ? mapConfirmation(res.rows[0]) : null;
+      },
+
+      // ---------------------------------------------------------------------
+      // Remaining StoreTx methods — implemented in Stages 4B-B3 .. 4B-C
       // ---------------------------------------------------------------------
       insertInboxEvent: notImplemented("insertInboxEvent"),
       insertInboxEventV2: notImplemented("insertInboxEventV2"),
@@ -327,15 +582,7 @@ export class PostgresConversationStore implements ConversationStore {
       markInboxEventProcessed: notImplemented("markInboxEventProcessed"),
       loadInboxEvent: notImplemented("loadInboxEvent"),
       linkInboxEventToConversation: notImplemented("linkInboxEventToConversation"),
-      createConversation: notImplemented("createConversation"),
-      loadConversation: notImplemented("loadConversation"),
-      saveConversation: notImplemented("saveConversation"),
       appendMessage: notImplemented("appendMessage"),
-      createPendingConfirmation: notImplemented("createPendingConfirmation"),
-      getActiveConfirmation: notImplemented("getActiveConfirmation"),
-      getConfirmationByIdAndGeneration: notImplemented("getConfirmationByIdAndGeneration"),
-      invalidateActiveConfirmations: notImplemented("invalidateActiveConfirmations"),
-      confirmPendingConfirmation: notImplemented("confirmPendingConfirmation"),
       recordRefusalEvidence: notImplemented("recordRefusalEvidence"),
       getValidRefusalEvidence: notImplemented("getValidRefusalEvidence"),
       invalidateRefusalEvidence: notImplemented("invalidateRefusalEvidence"),
