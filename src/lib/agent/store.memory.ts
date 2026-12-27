@@ -751,6 +751,24 @@ export class InMemoryConversationStore implements ConversationStore {
         return null;
       },
 
+      getConfirmationByIdAndGeneration: async ({
+        tenantId,
+        conversationId,
+        confirmationId,
+        generation,
+      }) => {
+        const rec = this.confirmations.get(confirmationId);
+        if (
+          !rec ||
+          rec.tenant_id !== tenantId ||
+          rec.conversation_id !== conversationId ||
+          rec.generation !== generation
+        ) {
+          return null;
+        }
+        return clone(rec);
+      },
+
       invalidateActiveConfirmations: async (tenantId, conversationId) => {
         let count = 0;
         for (const c of this.confirmations.values()) {

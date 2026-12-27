@@ -4,3 +4,4 @@ export * from "./pii";
 export * from "./rules";
 export * from "./state-machine";
 export * from "./extractor";
+export * from "./action-preparation";

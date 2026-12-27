@@ -632,6 +632,12 @@ export interface StoreTx {
     tenantId: string,
     conversationId: string
   ): Promise<PendingConfirmationRecord | null>;
+  getConfirmationByIdAndGeneration(params: {
+    tenantId: string;
+    conversationId: string;
+    confirmationId: string;
+    generation: number;
+  }): Promise<PendingConfirmationRecord | null>;
   invalidateActiveConfirmations(
     tenantId: string,
     conversationId: string
