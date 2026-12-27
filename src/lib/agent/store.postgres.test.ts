@@ -1185,9 +1185,121 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
     const convLockIdx = mock.queries.findIndex(
       (c) => c.sql.includes("FROM conversations") && c.sql.includes("FOR UPDATE")
     );
+    const advisoryIdx = mock.queries.findIndex((c) =>
+      c.sql.includes("pg_advisory_xact_lock")
+    );
+    const opLockIdx = mock.queries.findIndex(
+      (c) => c.sql.includes("FROM operations") && c.sql.includes("FOR UPDATE")
+    );
     const authLockIdx = mock.queries.findIndex(
       (c) => c.sql.includes("FROM action_authorizations") && c.sql.includes("FOR UPDATE")
     );
-    assert.ok(convLockIdx >= 0 && authLockIdx > convLockIdx, "conversation lock must precede authorization lock");
+    assert.ok(
+      convLockIdx >= 0 && advisoryIdx > convLockIdx && opLockIdx > advisoryIdx && authLockIdx > opLockIdx,
+      "lock order must be conversation -> advisory(op_idem) -> operations -> authorization"
+    );
+  });
+
+  it("enforces recordRefusalEvidence trust boundary (decrypt + evaluateExplicitRefusal)", async () => {
+    const now = new Date("2026-12-27T10:00:00.000Z");
+    const events: Record<string, { id: string; conversation_id: string; event_type: string; event_payload_encrypted: string }> = {
+      "ev-ok": {
+        id: "ev-ok",
+        conversation_id: "c-ref",
+        event_type: "customer_message",
+        event_payload_encrypted: "enc:I refuse delivery.",
+      },
+      "ev-amb": {
+        id: "ev-amb",
+        conversation_id: "c-ref",
+        event_type: "customer_message",
+        event_payload_encrypted: "enc:I do not refuse delivery.",
+      },
+      "ev-unrel": {
+        id: "ev-unrel",
+        conversation_id: "c-ref",
+        event_type: "customer_message",
+        event_payload_encrypted: "enc:Please deliver tomorrow.",
+      },
+      "ev-receipt": {
+        id: "ev-receipt",
+        conversation_id: "c-ref",
+        event_type: "delivery_receipt",
+        event_payload_encrypted: "enc:I refuse delivery.",
+      },
+    };
+    const mock = makeMockPool((sql, params) => {
+      if (sql.includes("FROM inbox_events")) {
+        const row = events[String(params?.[1] ?? "")];
+        return { rows: row ? [row] : [] };
+      }
+      if (sql.includes("INSERT INTO refusal_evidence")) {
+        return {
+          rows: [
+            {
+              id: params?.[0],
+              tenant_id: params?.[1],
+              conversation_id: params?.[2],
+              confirmation_generation: params?.[3],
+              source_inbox_event_id: params?.[4],
+              validation_rule_id: params?.[5],
+              explicit_refusal: true,
+              status: "valid",
+              created_at: now,
+            },
+          ],
+        };
+      }
+      return { rows: [] };
+    });
+
+    // Fail closed when decryptPayload is not configured
+    const unconfigured = new PostgresConversationStore(mock.pool, { retryDelayMs: () => 0 });
+    await unconfigured.withTransaction(async (tx) => {
+      await assert.rejects(
+        () =>
+          tx.recordRefusalEvidence({
+            id: "re-unconf",
+            tenant_id: "t-1",
+            conversation_id: "c-ref",
+            confirmation_generation: 1,
+            source_inbox_event_id: "ev-ok",
+          }),
+        PersistenceInvariantError
+      );
+    });
+
+    const store = new PostgresConversationStore(mock.pool, {
+      retryDelayMs: () => 0,
+      decryptPayload: (ct) => {
+        if (!ct.startsWith("enc:")) throw new Error("bad ciphertext");
+        return ct.slice(4);
+      },
+    });
+    await store.withTransaction(async (tx) => {
+      for (const badId of ["ev-amb", "ev-unrel", "ev-receipt", "ev-missing"]) {
+        await assert.rejects(
+          () =>
+            tx.recordRefusalEvidence({
+              id: `re-${badId}`,
+              tenant_id: "t-1",
+              conversation_id: "c-ref",
+              confirmation_generation: 1,
+              source_inbox_event_id: badId,
+            }),
+          PersistenceInvariantError
+        );
+      }
+
+      const valid = await tx.recordRefusalEvidence({
+        id: "re-ok",
+        tenant_id: "t-1",
+        conversation_id: "c-ref",
+        confirmation_generation: 1,
+        source_inbox_event_id: "ev-ok",
+      });
+      assert.equal(valid.explicit_refusal, true);
+      assert.equal(valid.status, "valid");
+    });
   });
 });

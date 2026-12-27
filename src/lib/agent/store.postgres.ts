@@ -24,6 +24,7 @@ import {
   PersistenceInvariantError,
   PROVIDER_ACCOUNT_ID_RE,
   PROVIDER_NAME_RE,
+  evaluateExplicitRefusal,
   type ConfirmationStatus,
   type ConversationStore,
   type DeliveryReceiptConflictRecord,
@@ -45,6 +46,12 @@ const MAX_TX_RETRIES = 3;
 export interface PostgresStoreOptions {
   maxTxRetries?: number;
   retryDelayMs?: (attempt: number) => number;
+  /**
+   * Trusted decryption boundary used by `recordRefusalEvidence()` to inspect
+   * persisted inbound message text without trusting caller-supplied flags.
+   * When omitted, `recordRefusalEvidence()` fails closed.
+   */
+  decryptPayload?: (ciphertext: string) => string;
 }
 
 interface ProviderAccountBindingRow extends QueryResultRow {
@@ -447,11 +454,13 @@ export class PostgresConversationStore implements ConversationStore {
   private readonly pool: Pool;
   private readonly maxTxRetries: number;
   private readonly retryDelayMs: (attempt: number) => number;
+  private readonly decryptPayload: ((ciphertext: string) => string) | undefined;
 
   constructor(pool: Pool, options?: PostgresStoreOptions) {
     this.pool = pool;
     this.maxTxRetries = options?.maxTxRetries ?? MAX_TX_RETRIES;
     this.retryDelayMs = options?.retryDelayMs ?? ((attempt) => 10 * 2 ** attempt);
+    this.decryptPayload = options?.decryptPayload;
   }
 
   async withTransaction<T>(fn: (tx: StoreTx) => Promise<T>): Promise<T> {
@@ -1918,16 +1927,40 @@ export class PostgresConversationStore implements ConversationStore {
         const srcRes = await client.query<{
           id: string;
           conversation_id: string | null;
+          event_type: string;
           event_payload_encrypted: string;
         }>(
-          `SELECT id, conversation_id, event_payload_encrypted FROM inbox_events
+          `SELECT id, conversation_id, event_type, event_payload_encrypted FROM inbox_events
            WHERE tenant_id = $1 AND id = $2`,
           [rec.tenant_id, rec.source_inbox_event_id]
         );
         const src = srcRes.rows[0];
-        if (!src || src.conversation_id !== rec.conversation_id) {
+        if (
+          !src ||
+          src.conversation_id !== rec.conversation_id ||
+          src.event_type !== "customer_message"
+        ) {
           throw new PersistenceInvariantError(
-            "Refusal evidence source inbox event not found or belongs to another conversation"
+            "Refusal evidence source_inbox_event_id must be a customer_message in the same tenant and conversation"
+          );
+        }
+        if (!this.decryptPayload) {
+          throw new PersistenceInvariantError(
+            "decryptPayload boundary is not configured; cannot verify refusal evidence"
+          );
+        }
+        let actualMessageText: string;
+        try {
+          actualMessageText = this.decryptPayload(src.event_payload_encrypted);
+        } catch {
+          throw new PersistenceInvariantError(
+            "Failed to decrypt source inbox event payload for refusal evidence validation"
+          );
+        }
+        const evaluation = evaluateExplicitRefusal(actualMessageText);
+        if (!evaluation.explicitRefusal) {
+          throw new PersistenceInvariantError(
+            "Inbound customer message did not pass deterministic explicit refusal validation"
           );
         }
         try {
@@ -1935,7 +1968,7 @@ export class PostgresConversationStore implements ConversationStore {
             `INSERT INTO refusal_evidence (
                id, tenant_id, conversation_id, confirmation_generation,
                source_inbox_event_id, validation_rule_id, explicit_refusal, status
-             ) VALUES ($1,$2,$3,$4,$5,'explicit_refusal_v1',TRUE,'valid')
+             ) VALUES ($1,$2,$3,$4,$5,$6,TRUE,'valid')
              RETURNING *`,
             [
               rec.id,
@@ -1943,6 +1976,7 @@ export class PostgresConversationStore implements ConversationStore {
               rec.conversation_id,
               rec.confirmation_generation,
               rec.source_inbox_event_id,
+              evaluation.ruleId,
             ]
           );
           const row = res.rows[0];
@@ -1952,8 +1986,8 @@ export class PostgresConversationStore implements ConversationStore {
             conversation_id: String(row.conversation_id),
             confirmation_generation: Number(row.confirmation_generation),
             source_inbox_event_id: String(row.source_inbox_event_id),
-            validation_rule_id: String(row.validation_rule_id ?? "explicit_refusal_v1"),
-            explicit_refusal: Boolean(row.explicit_refusal ?? true),
+            validation_rule_id: String(row.validation_rule_id ?? evaluation.ruleId),
+            explicit_refusal: Boolean(row.explicit_refusal),
             status: row.status as "valid" | "invalidated",
             created_at: toIso((row.created_at ?? new Date()) as string | Date),
           };
@@ -2248,6 +2282,20 @@ export class PostgresConversationStore implements ConversationStore {
             `Conversation version mismatch: expected ${expectedConversationVersion}, got ${conv.version}`
           );
         }
+
+        // Serialize cross-conversation idempotency_key contention and pre-lock
+        // slot-3 operations strictly BEFORE acquiring slot-4 authorization lock.
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+          [`op_idem:${tenantId}:${idempotencyKey}`]
+        );
+        await client.query(
+          `SELECT id FROM operations
+           WHERE tenant_id = $1 AND conversation_id = $2
+           ORDER BY id
+           FOR UPDATE`,
+          [tenantId, conversationId]
+        );
 
         // Rev 4 lock slot 4: authorization
         const authRes = await client.query<Record<string, unknown>>(
