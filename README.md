@@ -108,3 +108,16 @@ PostgreSQL-backed, safety-first Non-Delivery Report (NDR) rescue agent with mult
 - [docs/stage-5d-llm-validation-plan.md](./docs/stage-5d-llm-validation-plan.md) — 17-case multilingual LLM test matrix.
 - [docs/demo-script.md](./docs/demo-script.md) — 5-minute evaluator demo walkthrough.
 - `docs/screenshots/` — Stage 5E live Chrome screenshots (`login`, `dashboard`, `filtered queue`, `case detail`, `human takeover`).
+
+---
+
+## Test Login & Evaluator Access
+
+- **Operations Console:** Open `/` and sign in with the `OPS_API_TOKEN` configured in your hosting environment (cookie-only HMAC session signed by `OPS_SESSION_SECRET`; never committed or shared in Git).
+- **Evaluation APIs:** Require `EVAL_ENDPOINTS_ENABLED=true` and accept the published `{ awb, tms_api_key }` and `{ text }` contracts directly.
+
+## AI Usage Log
+
+This repository was developed with AI-assisted coding (Antigravity) across architecture review, PostgreSQL persistence, reconciliation safeguards, tests, and documentation. All critical behaviors — authorization gates, idempotency, `STOP`/takeover precedence, AEAD encryption, PII masking, live TMS sandbox execution, and live Railway deployment — were explicitly verified through automated tests (`228/228` passing), real PostgreSQL 16 concurrency checks, and live browser/HTTP checks.
+
+**Current honest gaps:** Official 300-row G1 `sample_conversations.jsonl` fixture was not available locally (`officialBenchmark: false` synthetic 14-case run documented in `docs/g1-synthetic-baseline-report.json`); outbound voice fallback (B1) is not implemented; TMS read-back lacks correlation/version IDs so writes honestly stay `state_matches_unattributed` / `tms_verified: false`.

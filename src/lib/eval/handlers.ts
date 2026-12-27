@@ -1275,7 +1275,10 @@ export async function handleEvalConversationMessage(
 
         replyText = questionText;
       }
-    } else if (result.proposedAction === "close_politely") {
+    } else if (
+      result.proposedAction === "close_politely" ||
+      (result.state === "CLOSED" && result.aiSuppressed)
+    ) {
       replyText = localizeEvalReply(replyLanguage, "abuse_escalated", {
         awb: pre.conv.awb,
       });
