@@ -725,7 +725,7 @@ describe("Evaluation API route-level integration", () => {
     assert.equal(freshInsert.inserted, true);
   });
 
-  it("requires stable message_id / provider_message_id / Idempotency-Key (400 if omitted) and deduplicates Idempotency-Key header retries", async () => {
+  it("accepts { text } without message_id, rejects blank explicit IDs, and deduplicates Idempotency-Key header retries", async () => {
     const clk = makeFakeNow();
     const store = new InMemoryConversationStore({ now: clk.now });
     const { services, postCalls } = makeServices({
@@ -746,18 +746,21 @@ describe("Evaluation API route-level integration", () => {
     assert.equal(startRes.status, 200);
     const convId = startRes.body.conversation_id as string;
 
-    // Omitted ID -> 400
+    // Omitted ID -> accepted per official { text } evaluator contract (generates server-side ID)
     const missing = await handleEvalConversationMessage(
       postJson(`http://localhost/api/eval/conversations/${convId}/messages`, {
-        text: "Please deliver tomorrow morning",
+        text: "Hello, what options do I have?",
       }),
       convId,
       () => services,
       true
     );
-    assert.equal(missing.status, 400);
+    assert.equal(missing.status, 200);
+    assert.ok(Array.isArray(missing.body.messages));
+    assert.equal((missing.body.messages as Array<{ text: string }>).length, 1);
+    assert.equal(postCalls.length, 0);
 
-    // Whitespace-only header -> 400
+    // Explicitly passed whitespace-only header -> still rejected with 400
     const blankHeader = await handleEvalConversationMessage(
       postJson(
         `http://localhost/api/eval/conversations/${convId}/messages`,

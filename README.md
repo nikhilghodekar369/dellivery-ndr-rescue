@@ -55,7 +55,8 @@ PostgreSQL-backed, safety-first Non-Delivery Report (NDR) rescue agent with mult
 ### Evaluation Endpoints (`EVAL_ENDPOINTS_ENABLED=true` only)
 - `POST /api/eval/conversations` — `{ awb, tms_api_key }` → `{ conversation_id, messages: [{ text }] }`
   - Matches exact AWB from paginated `GET /v1/ndr`; returns `404` if missing, `409` if ambiguous, `422` for unknown NDR reason code.
-- `POST /api/eval/conversations/{id}/messages` — `{ message_id, text }` (or `Idempotency-Key` header) → `{ messages: [{ text }] }`
+- `POST /api/eval/conversations/{id}/messages` — `{ text }` (optional `message_id`, `provider_message_id`, or `Idempotency-Key` header) → `{ messages: [{ text }] }`
+  - Accepts the documented `{ "text": "..." }` contract directly by generating a server-side `eval:auto:<uuid>` ID when omitted (trade-off: transport-level duplicate HTTP retries are only deduplicated when a caller supplies an explicit ID/header; downstream single-use confirmation, `STOP` idempotency, and TMS `Idempotency-Key` guards remain enforced).
   - Enforces deterministic `STOP`, confirmation gate, pincode serviceability (`address_update`), explicit refusal evidence (`rto`), brand restrictions (`brand-config.ts`), exact-operation targeted dispatch/reconciliation, and never claims payment completed on `PREPAID_PENDING`.
 
 ### Operations Console APIs (cookie-only fail-closed auth; raw `Bearer` rejected)

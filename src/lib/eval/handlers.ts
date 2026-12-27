@@ -540,23 +540,36 @@ export async function handleEvalConversationMessage(
     };
   }
 
+  const hasExplicitId =
+    body.message_id !== undefined ||
+    body.provider_message_id !== undefined ||
+    req.headers.has("idempotency-key");
   const explicitIdRaw =
     body.message_id !== undefined
       ? body.message_id
       : body.provider_message_id !== undefined
         ? body.provider_message_id
         : req.headers.get("idempotency-key") ?? undefined;
-  if (typeof explicitIdRaw !== "string" || !explicitIdRaw.trim()) {
+  if (hasExplicitId && (typeof explicitIdRaw !== "string" || !explicitIdRaw.trim())) {
     return {
       status: 400,
       body: {
         error:
-          "A non-empty message_id, provider_message_id, or Idempotency-Key header is required",
+          "Provided message_id, provider_message_id, or Idempotency-Key header must be a non-empty string",
       },
       headers: { ...NO_STORE_HEADERS },
     };
   }
-  const msgId = explicitIdRaw.trim();
+  // Official evaluator contract accepts `{ "text": "..." }` without a caller-supplied
+  // message ID. When omitted, generate a server-side identity so the route works
+  // out of the box. Trade-off: without a caller-supplied ID or Idempotency-Key,
+  // transport-level duplicate HTTP retries cannot be deduplicated at ingress;
+  // downstream single-use confirmation, STOP idempotency, and TMS Idempotency-Key
+  // protections remain enforced.
+  const msgId =
+    hasExplicitId && typeof explicitIdRaw === "string"
+      ? explicitIdRaw.trim()
+      : `eval:auto:${crypto.randomUUID()}`;
 
   let services: EvalHandlerServices | undefined;
   try {
