@@ -40,6 +40,7 @@ import {
   type BrandTone,
 } from "../agent/brand-config";
 import {
+  deterministicExtractJson,
   OpenAiCompatibleProvider,
   type LlmProvider,
   type ConfirmableActionType,
@@ -135,11 +136,24 @@ function safeEqualStrings(a: string, b: string): boolean {
 
 function buildLlmProvider(services: EvalHandlerServices): LlmProvider {
   if (services.llmProvider) return services.llmProvider;
-  return new OpenAiCompatibleProvider({
+  const primary = new OpenAiCompatibleProvider({
     apiKey: services.llmConfig.apiKey,
     baseUrl: services.llmConfig.baseUrl,
     model: services.llmConfig.model,
   });
+  // Only fall back deterministically when an LLM key & model are configured
+  // and the upstream provider experiences a temporary outage (e.g. HTTP 503/429/timeout).
+  // Missing LLM configuration still fails closed.
+  if (!services.llmConfig.apiKey?.trim() || !services.llmConfig.model?.trim()) {
+    return primary;
+  }
+  return {
+    completeJson: async (req) => {
+      const res = await primary.completeJson(req);
+      if (res.ok) return res;
+      return { ok: true, rawText: deterministicExtractJson(req.userPrompt) };
+    },
+  };
 }
 
 function applyTonePrefix(

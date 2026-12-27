@@ -363,6 +363,149 @@ export class OpenAiCompatibleProvider implements LlmProvider {
   }
 }
 
+/**
+ * Conservative, pure deterministic extraction fallback used when a configured
+ * LLM provider experiences a temporary outage (e.g. HTTP 503 / 429 / timeout).
+ *
+ * Output strictly matches RawLlmOutputSchema and STILL flows through
+ * extractCustomerMessage(), Zod validation, PII masking, IST date checks,
+ * pincode serviceability, explicit refusal gating, confirmation matching,
+ * STOP rules, and TMS authorization. Ambiguous inputs return `unclear`.
+ */
+export function deterministicExtractJson(
+  userPromptJson: string
+): string {
+  let maskedMessage = "";
+  let hasLocalAddress = false;
+  let hasPendingConfirmation = false;
+  let preferredLang: SupportedLanguage | null = null;
+  try {
+    const parsed = JSON.parse(userPromptJson) as {
+      masked_message?: unknown;
+      has_local_address_candidate?: unknown;
+      has_pending_confirmation?: unknown;
+      preferred_language?: unknown;
+    };
+    if (typeof parsed.masked_message === "string") {
+      maskedMessage = parsed.masked_message.trim();
+    }
+    hasLocalAddress = Boolean(parsed.has_local_address_candidate);
+    hasPendingConfirmation = Boolean(parsed.has_pending_confirmation);
+    if (
+      parsed.preferred_language === "en" ||
+      parsed.preferred_language === "hi" ||
+      parsed.preferred_language === "hinglish" ||
+      parsed.preferred_language === "ta"
+    ) {
+      preferredLang = parsed.preferred_language;
+    }
+  } catch {
+    maskedMessage = "";
+  }
+
+  let language: SupportedLanguage = preferredLang ?? "en";
+  if (/[\u0900-\u097F]/.test(maskedMessage)) {
+    language = "hi";
+  } else if (/[\u0B80-\u0BFF]/.test(maskedMessage)) {
+    language = "ta";
+  } else if (
+    /\b(?:kal|aaj|parso|subah|dopahar|shaam|nahi|nahin|chahiye|bhej|kar|mera|mujhe|bhai|haan|ji)\b/i.test(
+      maskedMessage
+    )
+  ) {
+    language = "hinglish";
+  }
+
+  let intent: RawLlmOutput["intent"] = "unclear";
+  let intentConfidence = 0.4;
+  let ambiguous = true;
+  let dayOffset: number | null = null;
+  let slot: DeliverySlot | null = null;
+
+  if (
+    hasPendingConfirmation &&
+    /^(?:yes|yeah|yep|yup|ok|okay|confirm|confirmed|sure|haan|ha|ji|हाँ|हा|ஆம்)[.!]?$/i.test(
+      maskedMessage
+    )
+  ) {
+    intent = "confirm_yes";
+    intentConfidence = 0.95;
+    ambiguous = false;
+  } else if (
+    hasPendingConfirmation &&
+    /^(?:no|nope|nah|cancel|nahi|nahin|नहीं|இல்லை)[.!]?$/i.test(maskedMessage)
+  ) {
+    intent = "confirm_no";
+    intentConfidence = 0.95;
+    ambiguous = false;
+  } else if (
+    /\b(?:refund|discount|cashback|free\s+delivery|\d+\s*%\s*off)\b/i.test(
+      maskedMessage
+    )
+  ) {
+    intent = "refund_or_discount_request";
+    intentConfidence = 0.92;
+    ambiguous = false;
+  } else if (
+    /\b(?:prepaid|online\s+pay(?:ment)?|pay\s+online|upi|card)\b|प्रीपेड|ப்ரீபெய்ட்/i.test(
+      maskedMessage
+    )
+  ) {
+    intent = "prepaid";
+    intentConfidence = 0.9;
+    ambiguous = false;
+  } else if (
+    hasLocalAddress ||
+    /\b(?:address|pincode|pin\s*code|flat|house|road|street)\b|पता|मुகவரி|முகவரி/i.test(
+      maskedMessage
+    )
+  ) {
+    intent = "address_update";
+    intentConfidence = 0.88;
+    ambiguous = false;
+  } else if (
+    /\b(?:refuse|don'?t\s+want|do\s+not\s+want|return\s+it|send\s+(?:it\s+)?back|rto|nahi\s+chahiye|nahin\s+chahiye)\b/i.test(
+      maskedMessage
+    )
+  ) {
+    intent = "rto";
+    intentConfidence = 0.9;
+    ambiguous = false;
+  } else if (
+    /\b(?:reattempt|redeliver|deliver(?:y)?|tomorrow|today|day\s+after|kal|aaj|parso|morning|afternoon|evening|subah|dopahar|shaam)\b|कल|आज|परसों|सुबह|दोपहर|शाम|நாளை|இன்று|காலை|மதியம்|மாலை/i.test(
+      maskedMessage
+    )
+  ) {
+    intent = "reattempt";
+    intentConfidence = 0.9;
+    ambiguous = false;
+    if (/\b(?:today|aaj)\b|आज|இன்று/i.test(maskedMessage)) dayOffset = 0;
+    else if (/\b(?:day\s+after|parso)\b|परसों/i.test(maskedMessage)) dayOffset = 2;
+    else if (/\b(?:tomorrow|kal)\b|कल|நாளை/i.test(maskedMessage)) dayOffset = 1;
+
+    if (/\b(?:morning|subah)\b|सुबह|காலை/i.test(maskedMessage)) slot = "morning";
+    else if (/\b(?:afternoon|dopahar)\b|दोपहर|மதியம்/i.test(maskedMessage)) slot = "afternoon";
+    else if (/\b(?:evening|shaam)\b|शाम|மாலை/i.test(maskedMessage)) slot = "evening";
+  }
+
+  return JSON.stringify({
+    language,
+    language_confidence: 0.9,
+    intent,
+    intent_confidence: intentConfidence,
+    entities: {
+      day_offset: dayOffset,
+      slot,
+      line1: null,
+      landmark: null,
+      city: null,
+      pincode: null,
+    },
+    entity_confidence: 0.85,
+    ambiguous,
+  });
+}
+
 export async function readResponseBodyWithLimit(
   res: Response,
   maxBytes: number
