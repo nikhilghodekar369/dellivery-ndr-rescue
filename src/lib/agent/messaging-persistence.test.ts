@@ -35,6 +35,27 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
   it("supports nullable provider_message_id on outbound creation and rejects null on inbound", async () => {
     const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
     await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
       await tx.createConversation({
         id: "c1",
         tenant_id: "t1",
@@ -81,6 +102,27 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
     const store = new InMemoryConversationStore({ now: () => new Date(clockMs) });
 
     await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
       await tx.createConversation({
         id: "c2",
         tenant_id: "t1",
@@ -203,6 +245,27 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
   it("handles early unmatched receipts, correlation, idempotency, conflicts, and monotonic ordering", async () => {
     const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
     await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
       await tx.createConversation({
         id: "c3",
         tenant_id: "t1",
@@ -337,6 +400,27 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
   it("cancels pending reminders on inbound reply and handles STOP before vs after dispatch authorization", async () => {
     const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
     await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
       await tx.createConversation({
         id: "c4",
         tenant_id: "t1",
@@ -453,6 +537,27 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
   it("rolls back all mutations when a transaction throws", async () => {
     const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
     await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
       await tx.createConversation({
         id: "c-rb",
         tenant_id: "t1",
@@ -494,6 +599,27 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
     const store = new InMemoryConversationStore({ now: () => new Date(clockMs) });
 
     await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
       await tx.createConversation({
         id: "c-dup",
         tenant_id: "t1",
@@ -618,6 +744,27 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
     const store = new InMemoryConversationStore({ now: () => new Date(clockMs) });
 
     await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
       await tx.createConversation({
         id: "c-ret",
         tenant_id: "t1",
@@ -1106,6 +1253,27 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
     const store = new InMemoryConversationStore({ now: () => new Date(clockMs) });
 
     await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
       await tx.createConversation({
         id: "c-corr",
         tenant_id: "t1",
@@ -1314,6 +1482,27 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
     const store = new InMemoryConversationStore({ now: () => new Date(clockMs) });
 
     await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
       await tx.createConversation({
         id: "c-seq",
         tenant_id: "t1",
@@ -1475,5 +1664,1703 @@ describe("Stage 3D-2 messaging & reminder persistence", () => {
       });
       assert.equal(ok.authorized, true);
     });
+  });
+
+  it("enforces immutable provider-account bindings, secret isolation, rotation, and disablement before dispatch", async () => {
+    const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
+
+    await store.withTransaction(async (tx) => {
+      // Invalid charset (dot / uppercase) rejected
+      await assert.rejects(
+        () =>
+          tx.createProviderAccountBinding({
+            id: "b-bad",
+            tenantId: "t1",
+            providerName: "whatsapp",
+            providerAccountId: "acct.BAD",
+            webhookSecretsEncrypted: ["enc-s1"],
+          }),
+        PersistenceInvariantError
+      );
+
+      // Create valid binding; metadata omits secrets
+      const created = await tx.createProviderAccountBinding({
+        id: "b-1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_acct-1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      assert.equal(created.active, true);
+      assert.equal("webhook_secrets_encrypted" in created, false);
+
+      // Duplicate binding (even for another tenant) rejected
+      await assert.rejects(
+        () =>
+          tx.createProviderAccountBinding({
+            id: "b-dup",
+            tenantId: "t2",
+            providerName: "whatsapp",
+            providerAccountId: "wa_acct-1",
+            webhookSecretsEncrypted: ["enc-s2"],
+          }),
+        PersistenceInvariantError
+      );
+
+      // Missing binding -> not_found
+      assert.deepEqual(
+        await tx.getProviderAccountVerificationSecrets({
+          providerName: "whatsapp",
+          providerAccountId: "unknown_acct",
+        }),
+        { status: "not_found" }
+      );
+
+      // Active binding -> returns secrets only via verification boundary
+      const ver = await tx.getProviderAccountVerificationSecrets({
+        providerName: "whatsapp",
+        providerAccountId: "wa_acct-1",
+      });
+      assert.equal(ver.status, "active");
+      if (ver.status === "active") {
+        assert.equal(ver.tenantId, "t1");
+        assert.deepEqual(ver.secretsEncrypted, ["enc-s1"]);
+      }
+
+      // Rotate secrets -> updated + audited
+      const rot = await tx.rotateProviderAccountWebhookSecrets({
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_acct-1",
+        newSecretsEncrypted: ["enc-s1", "enc-s2"],
+        rotatedBy: "ops-admin",
+      });
+      assert.equal(rot.last_rotated_by, "ops-admin");
+      assert.ok(rot.last_rotated_at);
+
+      // Active binding with empty secrets -> missing_secrets
+      await tx.createProviderAccountBinding({
+        id: "b-empty",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_empty",
+        webhookSecretsEncrypted: [],
+      });
+      assert.deepEqual(
+        await tx.getProviderAccountVerificationSecrets({
+          providerName: "whatsapp",
+          providerAccountId: "wa_empty",
+        }),
+        { status: "missing_secrets" }
+      );
+
+      // Seed account-bound outbound message
+      await tx.createConversation({
+        id: "c-acct",
+        tenant_id: "t1",
+        ndr_id: "NDR-ACCT",
+        awb: "AWB-ACCT",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+      await tx.appendMessage({
+        id: "m-acct",
+        tenant_id: "t1",
+        conversation_id: "c-acct",
+        direction: "outbound",
+        provider_message_id: null,
+        provider_name: "whatsapp",
+        provider_account_id: "wa_acct-1",
+        raw_text_encrypted: "enc-msg",
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-acct",
+        tenant_id: "t1",
+        conversation_id: "c-acct",
+        kind: "outbound_message",
+        operation_id: null,
+        message_id: "m-acct",
+        provider_idempotent: true,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date(BASE_MS).toISOString(),
+      });
+
+      const c = await tx.claimOutboundMessageLeaseOnly({
+        tenantId: "t1",
+        workerId: "w-acct",
+        leaseDurationMs: 10_000,
+      });
+      assert.equal(c.status, "claimed");
+      if (c.status !== "claimed") return;
+
+      // Mismatched providerAccountId rejected
+      const mismatch = await tx.authorizeOutboundAttemptAtomic({
+        tenantId: "t1",
+        conversationId: "c-acct",
+        messageId: "m-acct",
+        outboxId: "ob-acct",
+        attemptId: "att-acct-mismatch",
+        claim: { workerId: "w-acct", leaseToken: c.outbox.lease_token },
+        payloadHash: "ph-acct",
+        providerName: "whatsapp",
+        providerAccountId: "wa_other",
+      });
+      assert.equal(mismatch.authorized, false);
+      if (!mismatch.authorized) assert.equal(mismatch.reason, "PROVIDER_ACCOUNT_MISMATCH");
+
+      // Disable account -> inactive & blocks outbound dispatch authorization
+      const dis = await tx.disableProviderAccountBinding({
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_acct-1",
+        disabledBy: "sec-admin",
+      });
+      assert.equal(dis.active, false);
+      assert.equal(dis.disabled_by, "sec-admin");
+      assert.deepEqual(
+        await tx.getProviderAccountVerificationSecrets({
+          providerName: "whatsapp",
+          providerAccountId: "wa_acct-1",
+        }),
+        { status: "inactive" }
+      );
+
+      const blocked = await tx.authorizeOutboundAttemptAtomic({
+        tenantId: "t1",
+        conversationId: "c-acct",
+        messageId: "m-acct",
+        outboxId: "ob-acct",
+        attemptId: "att-acct-blocked",
+        claim: { workerId: "w-acct", leaseToken: c.outbox.lease_token },
+        payloadHash: "ph-acct",
+        providerName: "whatsapp",
+        providerAccountId: "wa_acct-1",
+      });
+      assert.equal(blocked.authorized, false);
+      if (!blocked.authorized) assert.equal(blocked.reason, "PROVIDER_ACCOUNT_DISABLED");
+      assert.equal((await tx.listOutboundAttempts("t1", "m-acct")).length, 0);
+
+      // Invalid providerName rejected (colon separator / uppercase)
+      await assert.rejects(
+        () =>
+          tx.createProviderAccountBinding({
+            id: "b-bad-prov",
+            tenantId: "t1",
+            providerName: "Whats:App",
+            providerAccountId: "wa_valid",
+            webhookSecretsEncrypted: ["enc-s1"],
+          }),
+        PersistenceInvariantError
+      );
+
+      // Duplicate binding record ID rejected even for a different composite key
+      await assert.rejects(
+        () =>
+          tx.createProviderAccountBinding({
+            id: "b-1",
+            tenantId: "t1",
+            providerName: "whatsapp",
+            providerAccountId: "wa_other-id",
+            webhookSecretsEncrypted: ["enc-s1"],
+          }),
+        PersistenceInvariantError
+      );
+
+      // Legacy message (null account) cannot be newly authorized via requireAccountBinding or caller-supplied account
+      await tx.appendMessage({
+        id: "m-legacy-null",
+        tenant_id: "t1",
+        conversation_id: "c-acct",
+        direction: "outbound",
+        provider_message_id: null,
+        provider_name: "whatsapp",
+        raw_text_encrypted: "enc-legacy",
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-legacy-null",
+        tenant_id: "t1",
+        conversation_id: "c-acct",
+        kind: "outbound_message",
+        operation_id: null,
+        message_id: "m-legacy-null",
+        provider_idempotent: true,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date(BASE_MS).toISOString(),
+      });
+      const cLeg = await tx.claimOutboundMessageLeaseOnly({
+        tenantId: "t1",
+        workerId: "w-leg",
+        leaseDurationMs: 10_000,
+      });
+      assert.equal(cLeg.status, "claimed");
+      if (cLeg.status !== "claimed") return;
+
+      const noAcct = await tx.authorizeOutboundAttemptAtomic({
+        tenantId: "t1",
+        conversationId: "c-acct",
+        messageId: "m-legacy-null",
+        outboxId: cLeg.outbox.id,
+        attemptId: "att-leg-1",
+        claim: { workerId: "w-leg", leaseToken: cLeg.outbox.lease_token },
+        payloadHash: "ph-leg",
+        providerName: "whatsapp",
+        requireAccountBinding: true,
+      });
+      assert.equal(noAcct.authorized, false);
+      if (!noAcct.authorized) assert.equal(noAcct.reason, "MISSING_PROVIDER_ACCOUNT_ID");
+
+      const bindLegacy = await tx.authorizeOutboundAttemptAtomic({
+        tenantId: "t1",
+        conversationId: "c-acct",
+        messageId: "m-legacy-null",
+        outboxId: cLeg.outbox.id,
+        attemptId: "att-leg-2",
+        claim: { workerId: "w-leg", leaseToken: cLeg.outbox.lease_token },
+        payloadHash: "ph-leg",
+        providerName: "whatsapp",
+        providerAccountId: "wa_empty",
+      });
+      assert.equal(bindLegacy.authorized, false);
+      if (!bindLegacy.authorized) assert.equal(bindLegacy.reason, "MESSAGE_MISSING_PROVIDER_ACCOUNT");
+      // Legacy message remains null (never silently bound)
+      assert.equal((await tx.getMessageById("t1", "m-legacy-null"))?.provider_account_id ?? null, null);
+    });
+  });
+
+  it("handles account-aware insertInboxEventV2 outcomes and durable MessageIntegrityConflictRecord", async () => {
+    const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
+
+    await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-s1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-s2"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-v2-t2",
+        tenantId: "t2",
+        providerName: "whatsapp",
+        providerAccountId: "wa_t2",
+        webhookSecretsEncrypted: ["enc-t2"],
+      });
+      await tx.createConversation({
+        id: "c-v2",
+        tenant_id: "t1",
+        ndr_id: "NDR-V2",
+        awb: "AWB-V2",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+
+      const base = {
+        tenant_id: "t1",
+        conversation_id: "c-v2",
+        source: "customer_channel" as const,
+        event_type: "customer_message" as const,
+        canonical_event_id: "pm-v2-1",
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        payload_hash: "hash-orig",
+        event_payload_encrypted: "enc-orig",
+        received_at: new Date(BASE_MS).toISOString(),
+        provider_sequence: 1,
+      };
+
+      // 1) First insert -> inserted (persists provider_name & provider_account_id)
+      const r1 = await tx.insertInboxEventV2({ ...base, id: "ib-v2-1" });
+      assert.equal(r1.outcome, "inserted");
+      if (r1.outcome === "inserted") {
+        assert.equal(r1.record.provider_name, "whatsapp");
+        assert.equal(r1.record.provider_account_id, "wa_a1");
+      }
+      const loaded = await tx.loadInboxEvent("t1", "ib-v2-1");
+      assert.equal(loaded?.provider_name, "whatsapp");
+      assert.equal(loaded?.provider_account_id, "wa_a1");
+
+      // 2) Same key + same hash -> duplicate_idempotent
+      const r2 = await tx.insertInboxEventV2({ ...base, id: "ib-v2-2" });
+      assert.equal(r2.outcome, "duplicate_idempotent");
+      assert.equal(r2.record.id, "ib-v2-1");
+
+      // 3) Same canonical_event_id on different provider_account_id -> inserted separately
+      const rOtherAcct = await tx.insertInboxEventV2({
+        ...base,
+        id: "ib-v2-acct2",
+        provider_account_id: "wa_a2",
+      });
+      assert.equal(rOtherAcct.outcome, "inserted");
+
+      // 4) Same key + different hash -> integrity_conflict (original preserved, conflict durable)
+      const rConf = await tx.insertInboxEventV2({
+        ...base,
+        id: "ib-v2-conf",
+        payload_hash: "hash-tampered",
+        event_payload_encrypted: "enc-tampered",
+      });
+      assert.equal(rConf.outcome, "integrity_conflict");
+      if (rConf.outcome === "integrity_conflict") {
+        assert.equal(rConf.original.payload_hash, "hash-orig");
+        assert.equal(rConf.conflict.conflicting_event_id, "ib-v2-conf");
+        assert.equal(rConf.conflict.original_fingerprint, "hash-orig");
+        assert.equal(rConf.conflict.conflicting_fingerprint, "hash-tampered");
+        assert.equal(rConf.conflict.resolution_status, "unresolved");
+
+        // Repeating same conflict is idempotent
+        const rConf2 = await tx.insertInboxEventV2({
+          ...base,
+          id: "ib-v2-conf2",
+          payload_hash: "hash-tampered",
+          event_payload_encrypted: "enc-tampered",
+        });
+        assert.equal(rConf2.outcome, "integrity_conflict");
+        assert.equal((await tx.listMessageIntegrityConflicts("t1", "whatsapp", "wa_a1")).length, 1);
+
+        // Operator resolution requires identity & note, rejects double resolve
+        await assert.rejects(
+          () =>
+            tx.resolveMessageIntegrityConflict({
+              tenantId: "t1",
+              conflictId: rConf.conflict.id,
+              resolutionStatus: "resolved_keep_original",
+              resolvedBy: "   ",
+              resolutionNote: "note",
+            }),
+          PersistenceInvariantError
+        );
+        const resolved = await tx.resolveMessageIntegrityConflict({
+          tenantId: "t1",
+          conflictId: rConf.conflict.id,
+          resolutionStatus: "resolved_keep_original",
+          resolvedBy: "ops-1",
+          resolutionNote: "Verified original payload matches provider audit log",
+        });
+        assert.equal(resolved.resolution_status, "resolved_keep_original");
+        assert.equal(resolved.resolved_by, "ops-1");
+        assert.ok(resolved.resolved_at);
+
+        const audits = await tx.listMessageIntegrityConflictAuditEvents("t1", rConf.conflict.id);
+        assert.equal(audits.length, 1);
+        assert.equal(audits[0].operator_id, "ops-1");
+        assert.equal(audits[0].resolution_status, "resolved_keep_original");
+        assert.equal(audits[0].resolved_at, resolved.resolved_at);
+
+        await assert.rejects(
+          () =>
+            tx.resolveMessageIntegrityConflict({
+              tenantId: "t1",
+              conflictId: rConf.conflict.id,
+              resolutionStatus: "resolved_escalated",
+              resolvedBy: "ops-2",
+              resolutionNote: "second attempt",
+            }),
+          PersistenceInvariantError
+        );
+      }
+
+      // 5) Invalid provider_account_id rejected
+      await assert.rejects(
+        () =>
+          tx.insertInboxEventV2({
+            ...base,
+            id: "ib-v2-bad",
+            provider_account_id: "BAD.ACCT",
+          }),
+        PersistenceInvariantError
+      );
+
+      // 6) Empty canonical_event_id rejected
+      await assert.rejects(
+        () =>
+          tx.insertInboxEventV2({
+            ...base,
+            id: "ib-v2-empty-cid",
+            canonical_event_id: "   ",
+          }),
+        PersistenceInvariantError
+      );
+
+      // 7) Unknown account rejected
+      await assert.rejects(
+        () =>
+          tx.insertInboxEventV2({
+            ...base,
+            id: "ib-v2-unknown-acct",
+            provider_account_id: "wa_nonexistent",
+          }),
+        PersistenceInvariantError
+      );
+
+      // 8) Cross-tenant account rejected
+      await assert.rejects(
+        () =>
+          tx.insertInboxEventV2({
+            ...base,
+            id: "ib-v2-xtenant",
+            provider_account_id: "wa_t2",
+          }),
+        PersistenceInvariantError
+      );
+
+      // 9) Provider-name mismatch rejected
+      await assert.rejects(
+        () =>
+          tx.insertInboxEventV2({
+            ...base,
+            id: "ib-v2-provmismatch",
+            provider_name: "sms",
+          }),
+        PersistenceInvariantError
+      );
+
+      // 10) Disabled account rejected (even for duplicate event)
+      await tx.disableProviderAccountBinding({
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        disabledBy: "sec-admin",
+      });
+      await assert.rejects(
+        () =>
+          tx.insertInboxEventV2({
+            ...base,
+            id: "ib-v2-after-disable",
+          }),
+        PersistenceInvariantError
+      );
+    });
+  });
+
+  it("atomically ingests explicit STOP, ambiguous STOP, duplicate STOP, and preserves dispatched TMS ops", async () => {
+    const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
+
+    await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-stop-1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_stop",
+        webhookSecretsEncrypted: ["enc-stop"],
+      });
+      await tx.createConversation({
+        id: "c-stop-atom",
+        tenant_id: "t1",
+        ndr_id: "NDR-STOP-A",
+        awb: "AWB-STOP-A",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 1,
+        reminder_status: "reserved",
+        ai_paused: false,
+      });
+
+      // Unsent outbound message (should be cancelled)
+      await tx.appendMessage({
+        id: "m-out-unsent",
+        tenant_id: "t1",
+        conversation_id: "c-stop-atom",
+        direction: "outbound",
+        provider_message_id: null,
+        provider_name: "whatsapp",
+        provider_account_id: "wa_stop",
+        raw_text_encrypted: "enc-unsent",
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-out-unsent",
+        tenant_id: "t1",
+        conversation_id: "c-stop-atom",
+        kind: "outbound_message",
+        operation_id: null,
+        message_id: "m-out-unsent",
+        provider_idempotent: false,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date(BASE_MS).toISOString(),
+      });
+
+      // Pending reminder linked to unsent outbound (should be cancelled)
+      await tx.reserveReminderJob({
+        id: "rem-stop-atom",
+        tenant_id: "t1",
+        conversation_id: "c-stop-atom",
+        job_key: "jk-stop-atom",
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        run_at: new Date(BASE_MS).toISOString(),
+      });
+      await tx.linkReminderToOutbox({
+        tenantId: "t1",
+        reminderId: "rem-stop-atom",
+        outboxEventId: "ob-out-unsent",
+      });
+
+      // Active confirmation (should be invalidated)
+      await tx.createPendingConfirmation({
+        id: "conf-stop-atom",
+        tenant_id: "t1",
+        conversation_id: "c-stop-atom",
+        generation: 1,
+        action: "reattempt",
+        question_text: "Confirm reattempt tomorrow morning?",
+        entities: { day_offset: 1, slot: "morning" },
+        status: "active",
+        expires_at: new Date(BASE_MS + 60_000).toISOString(),
+      });
+
+      // Explicit STOP missing opt-out payload/hash -> rejected without creating operation
+      await assert.rejects(
+        () =>
+          tx.ingestInboundMessageWithControlAtomic({
+            tenantId: "t1",
+            conversationId: "c-stop-atom",
+            providerName: "whatsapp",
+            providerAccountId: "wa_stop",
+            providerConversationId: "pconv-stop-1",
+            inboxEventId: "ib-stop-no-payload",
+            canonicalEventId: "pm-stop-no-payload",
+            payloadHash: "ph-stop-no-payload",
+            eventPayloadEncrypted: "enc-stop-ev",
+            messageId: "m-in-stop-no-payload",
+            providerMessageId: "pm-stop-no-payload",
+            rawTextEncrypted: "enc-STOP",
+            stopClassification: "explicit_stop",
+          }),
+        PersistenceInvariantError
+      );
+
+      const canonicalEmptyHash =
+        "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"; // sha256("{}")
+
+      // Seed an already-dispatched TMS operation (must become unknown + suppressed + needs_review, never cancelled)
+      await tx.createOperation({
+        id: "op-dispatched-stop",
+        tenant_id: "t1",
+        conversation_id: "c-stop-atom",
+        shipment_id: "AWB-STOP-A",
+        action: "reattempt",
+        idempotency_key: "k-dispatched-stop",
+        request_payload_encrypted: "enc-op-disp",
+        status: "pending",
+        tms_verified: false,
+        attempts: 0,
+        last_error_code: null,
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-dispatched-stop",
+        tenant_id: "t1",
+        conversation_id: "c-stop-atom",
+        kind: "tms_operation",
+        operation_id: "op-dispatched-stop",
+        message_id: null,
+        provider_idempotent: true,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date(BASE_MS - 1_000).toISOString(),
+      });
+      let dispClaim = await tx.claimNextOutboxEvent({
+        tenantId: "t1",
+        workerId: "w-disp-stop",
+        leaseDurationMs: 10_000,
+      });
+      if (dispClaim && dispClaim.id !== "ob-dispatched-stop") {
+        dispClaim = await tx.claimNextOutboxEvent({
+          tenantId: "t1",
+          workerId: "w-disp-stop",
+          leaseDurationMs: 10_000,
+        });
+      }
+      assert.equal(dispClaim?.id, "ob-dispatched-stop");
+      await tx.createOperationAttempt({
+        attemptId: "att-disp-stop",
+        startEventId: "ev-disp-start",
+        tenantId: "t1",
+        operationId: "op-dispatched-stop",
+        outboxId: "ob-dispatched-stop",
+        claim: { workerId: "w-disp-stop", leaseToken: dispClaim!.lease_token },
+      });
+      await tx.recordAttemptDispatchIntent({
+        tenantId: "t1",
+        attemptId: "att-disp-stop",
+        outboxId: "ob-dispatched-stop",
+        claim: { workerId: "w-disp-stop", leaseToken: dispClaim!.lease_token },
+        eventId: "ev-disp-intent",
+      });
+
+      // Explicit STOP arbitrary hash -> rejected
+      await assert.rejects(
+        () =>
+          tx.ingestInboundMessageWithControlAtomic({
+            tenantId: "t1",
+            conversationId: "c-stop-atom",
+            providerName: "whatsapp",
+            providerAccountId: "wa_stop",
+            providerConversationId: "pconv-stop-1",
+            inboxEventId: "ib-stop-bad-hash",
+            canonicalEventId: "pm-stop-bad-hash",
+            payloadHash: "ph-stop-bad-hash",
+            eventPayloadEncrypted: "enc-stop-ev",
+            messageId: "m-in-stop-bad-hash",
+            providerMessageId: "pm-stop-bad-hash",
+            rawTextEncrypted: "enc-STOP",
+            stopClassification: "explicit_stop",
+            optOutEmptyPayloadEncrypted: "enc-real-empty-optout",
+            optOutEmptyPayloadHash: "not-the-sha256-of-empty-object",
+          }),
+        PersistenceInvariantError
+      );
+
+      // Seed an undispatched TMS operation (should be cancelled, outbox cancelled)
+      await tx.createOperation({
+        id: "op-undispatched-stop",
+        tenant_id: "t1",
+        conversation_id: "c-stop-atom",
+        shipment_id: "AWB-STOP-A",
+        action: "prepaid",
+        idempotency_key: "k-undispatched-stop",
+        request_payload_encrypted: "enc-op",
+        status: "pending",
+        tms_verified: false,
+        attempts: 0,
+        last_error_code: null,
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-undispatched-stop",
+        tenant_id: "t1",
+        conversation_id: "c-stop-atom",
+        kind: "tms_operation",
+        operation_id: "op-undispatched-stop",
+        message_id: null,
+        provider_idempotent: true,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date(BASE_MS).toISOString(),
+      });
+
+      // Explicit STOP
+      const r1 = await tx.ingestInboundMessageWithControlAtomic({
+        tenantId: "t1",
+        conversationId: "c-stop-atom",
+        providerName: "whatsapp",
+        providerAccountId: "wa_stop",
+        providerConversationId: "pconv-stop-1",
+        inboxEventId: "ib-stop-1",
+        canonicalEventId: "pm-stop-1",
+        payloadHash: "ph-stop-1",
+        eventPayloadEncrypted: "enc-stop-ev",
+        messageId: "m-in-stop-1",
+        providerMessageId: "pm-stop-1",
+        rawTextEncrypted: "enc-STOP",
+        stopClassification: "explicit_stop",
+        optOutEmptyPayloadEncrypted: "enc-real-empty-optout",
+        optOutEmptyPayloadHash: canonicalEmptyHash,
+        timelineEventId: "tl-stop-1",
+      });
+      assert.equal(r1.outcome, "ingested");
+      if (r1.outcome !== "ingested") return;
+      assert.equal(r1.message.provider_conversation_id, "pconv-stop-1");
+      assert.equal(r1.conversation.state, "OPTED_OUT");
+      assert.equal(r1.conversation.ai_paused, true);
+      assert.deepEqual(r1.cancelledReminderIds, ["rem-stop-atom"]);
+      assert.deepEqual(r1.cancelledOutboundMessageIds, ["m-out-unsent"]);
+      assert.equal(r1.invalidatedConfirmations, 1);
+      assert.ok(r1.optOutOperationId);
+
+      // Verify persisted undispatched TMS operation and outbox were cancelled by applyWithdrawalToOperation()
+      const undispatchedOp = await tx.getOperation("t1", "op-undispatched-stop");
+      const undispatchedOb = await tx.getOutboxById("t1", "ob-undispatched-stop");
+      assert.equal(undispatchedOp?.status, "cancelled");
+      assert.equal(undispatchedOb?.status, "cancelled");
+
+      // Verify persisted dispatched TMS operation became unknown + suppressed + needs_review (NOT cancelled)
+      const dispatchedOp = await tx.getOperation("t1", "op-dispatched-stop");
+      const dispatchedOb = await tx.getOutboxById("t1", "ob-dispatched-stop");
+      assert.equal(dispatchedOp?.status, "unknown");
+      assert.equal(dispatchedOp?.suppressed_by_withdrawal, true);
+      assert.equal(dispatchedOp?.disposition, "needs_review");
+      assert.equal(dispatchedOp?.next_action_at, null);
+      assert.equal(dispatchedOb?.status, "unknown");
+      assert.equal(dispatchedOb?.lease_owner, null);
+      assert.equal(dispatchedOb?.lease_expires_at, null);
+      // Verify dispatched attempt remains untouched for read-only reconciliation
+      const dispAttempt = await tx.getOperationAttempt("t1", "att-disp-stop");
+      assert.equal(dispAttempt?.outcome, "started");
+      assert.equal(dispAttempt?.completed_at, null);
+      assert.ok(dispAttempt?.dispatch_intent_at);
+
+      // Duplicate event with mismatched providerConversationId -> rejected
+      await assert.rejects(
+        () =>
+          tx.ingestInboundMessageWithControlAtomic({
+            tenantId: "t1",
+            conversationId: "c-stop-atom",
+            providerName: "whatsapp",
+            providerAccountId: "wa_stop",
+            providerConversationId: "pconv-DIFFERENT",
+            inboxEventId: "ib-stop-bad-pconv",
+            canonicalEventId: "pm-stop-1",
+            payloadHash: "ph-stop-1",
+            eventPayloadEncrypted: "enc-stop-ev",
+            messageId: "m-in-stop-bad-pconv",
+            providerMessageId: "pm-stop-1",
+            rawTextEncrypted: "enc-STOP",
+            stopClassification: "none",
+          }),
+        /mismatched provider conversation/i
+      );
+
+      // Duplicate event with mismatched providerMessageId -> rejected
+      await assert.rejects(
+        () =>
+          tx.ingestInboundMessageWithControlAtomic({
+            tenantId: "t1",
+            conversationId: "c-stop-atom",
+            providerName: "whatsapp",
+            providerAccountId: "wa_stop",
+            providerConversationId: "pconv-stop-1",
+            inboxEventId: "ib-stop-bad-pmid",
+            canonicalEventId: "pm-stop-1",
+            payloadHash: "ph-stop-1",
+            eventPayloadEncrypted: "enc-stop-ev",
+            messageId: "m-in-stop-bad-pmid",
+            providerMessageId: "pm-DIFFERENT",
+            rawTextEncrypted: "enc-STOP",
+            stopClassification: "none",
+          }),
+        /mismatched provider conversation/i
+      );
+
+      // Duplicate STOP redelivery -> duplicate_idempotent, no second opt_out operation
+      const rDup = await tx.ingestInboundMessageWithControlAtomic({
+        tenantId: "t1",
+        conversationId: "c-stop-atom",
+        providerName: "whatsapp",
+        providerAccountId: "wa_stop",
+        providerConversationId: "pconv-stop-1",
+        inboxEventId: "ib-stop-dup",
+        canonicalEventId: "pm-stop-1",
+        payloadHash: "ph-stop-1",
+        eventPayloadEncrypted: "enc-stop-ev",
+        messageId: "m-in-stop-dup",
+        providerMessageId: "pm-stop-1",
+        rawTextEncrypted: "enc-STOP",
+        stopClassification: "explicit_stop",
+        optOutEmptyPayloadEncrypted: "enc-real-empty-optout",
+        optOutEmptyPayloadHash: canonicalEmptyHash,
+      });
+      assert.equal(rDup.outcome, "duplicate_idempotent");
+      const ops = await tx.listOperationsForConversation("t1", "c-stop-atom");
+      assert.equal(ops.filter((o) => o.action === "opt_out").length, 1);
+
+      // Duplicate canonicalEventId mapped to a different conversation -> rejected
+      await tx.createConversation({
+        id: "c-amb-stop",
+        tenant_id: "t1",
+        ndr_id: "NDR-AMB",
+        awb: "AWB-AMB",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+      await assert.rejects(
+        () =>
+          tx.ingestInboundMessageWithControlAtomic({
+            tenantId: "t1",
+            conversationId: "c-amb-stop",
+            providerName: "whatsapp",
+            providerAccountId: "wa_stop",
+            providerConversationId: "pconv-amb-1",
+            inboxEventId: "ib-stop-xconv",
+            canonicalEventId: "pm-stop-1",
+            payloadHash: "ph-stop-1",
+            eventPayloadEncrypted: "enc-stop-ev",
+            messageId: "m-in-stop-xconv",
+            providerMessageId: "pm-stop-xconv",
+            rawTextEncrypted: "enc-STOP",
+            stopClassification: "none",
+          }),
+        /different conversation/i
+      );
+
+      // Same providerMessageId under a different canonicalEventId -> rejected
+      await assert.rejects(
+        () =>
+          tx.ingestInboundMessageWithControlAtomic({
+            tenantId: "t1",
+            conversationId: "c-amb-stop",
+            providerName: "whatsapp",
+            providerAccountId: "wa_stop",
+            providerConversationId: "pconv-amb-1",
+            inboxEventId: "ib-dup-pmid",
+            canonicalEventId: "pm-different-event-id",
+            payloadHash: "ph-dup-pmid",
+            eventPayloadEncrypted: "enc-dup-pmid",
+            messageId: "m-in-dup-pmid",
+            providerMessageId: "pm-stop-1",
+            rawTextEncrypted: "enc-dup",
+            stopClassification: "none",
+          }),
+        PersistenceInvariantError
+      );
+
+      // Ambiguous STOP on a separate conversation -> HUMAN_TAKEOVER, zero opt_out ops
+      const rAmb = await tx.ingestInboundMessageWithControlAtomic({
+        tenantId: "t1",
+        conversationId: "c-amb-stop",
+        providerName: "whatsapp",
+        providerAccountId: "wa_stop",
+        providerConversationId: "pconv-amb-1",
+        inboxEventId: "ib-amb-1",
+        canonicalEventId: "pm-amb-1",
+        payloadHash: "ph-amb-1",
+        eventPayloadEncrypted: "enc-amb-ev",
+        messageId: "m-in-amb-1",
+        providerMessageId: "pm-amb-1",
+        rawTextEncrypted: "enc-stop-maybe",
+        stopClassification: "ambiguous_stop",
+      });
+      assert.equal(rAmb.outcome, "ingested");
+      if (rAmb.outcome === "ingested") {
+        assert.equal(rAmb.conversation.state, "HUMAN_TAKEOVER");
+        assert.equal(rAmb.conversation.ai_paused, true);
+        assert.equal(rAmb.optOutOperationId, null);
+      }
+      assert.equal((await tx.listOperationsForConversation("t1", "c-amb-stop")).length, 0);
+    });
+  });
+
+  it("invalidates undispatched authorization, cancels incomplete attempt, and records audit event on STOP", async () => {
+    const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
+    const canonicalEmptyHash =
+      "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+    await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-undisp-1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_undisp",
+        webhookSecretsEncrypted: ["enc-u"],
+      });
+      await tx.createConversation({
+        id: "c-undisp",
+        tenant_id: "t1",
+        ndr_id: "NDR-UNDISP",
+        awb: "AWB-UNDISP",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+      const auth = await tx.createAuthorizationSnapshot({
+        id: "auth-undisp-1",
+        tenant_id: "t1",
+        conversation_id: "c-undisp",
+        ndr_id: "NDR-UNDISP",
+        shipment_id: "AWB-UNDISP",
+        action: "prepaid",
+        status: "consumed",
+        confirmation_id: null,
+        confirmation_generation: null,
+        refusal_evidence_id: null,
+        serviceability_check_id: null,
+        source_event_id: "ev-src-1",
+        initiated_by: "customer",
+        canonical_schema_version: "tms-payload-v1",
+        normalized_payload_hash: "ph-undisp",
+        conversation_version: 1,
+        expires_at: new Date(BASE_MS + 60_000).toISOString(),
+      });
+      await tx.createOperation({
+        id: "op-undisp-1",
+        tenant_id: "t1",
+        conversation_id: "c-undisp",
+        shipment_id: "AWB-UNDISP",
+        action: "prepaid",
+        authorization_id: auth.id,
+        idempotency_key: "k-undisp-1",
+        request_payload_encrypted: "enc-op-undisp",
+        status: "pending",
+        tms_verified: false,
+        attempts: 0,
+        last_error_code: null,
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-undisp-1",
+        tenant_id: "t1",
+        conversation_id: "c-undisp",
+        kind: "tms_operation",
+        operation_id: "op-undisp-1",
+        message_id: null,
+        provider_idempotent: true,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date(BASE_MS).toISOString(),
+      });
+      const claim = await tx.claimNextOutboxEvent({
+        tenantId: "t1",
+        workerId: "w-undisp",
+        leaseDurationMs: 10_000,
+      });
+      assert.equal(claim?.id, "ob-undisp-1");
+      await tx.createOperationAttempt({
+        attemptId: "att-undisp-1",
+        startEventId: "ev-undisp-start",
+        tenantId: "t1",
+        operationId: "op-undisp-1",
+        outboxId: "ob-undisp-1",
+        claim: { workerId: "w-undisp", leaseToken: claim!.lease_token },
+      });
+
+      const res = await tx.ingestInboundMessageWithControlAtomic({
+        tenantId: "t1",
+        conversationId: "c-undisp",
+        providerName: "whatsapp",
+        providerAccountId: "wa_undisp",
+        providerConversationId: "pconv-undisp-1",
+        inboxEventId: "ib-undisp-stop",
+        canonicalEventId: "pm-undisp-stop",
+        payloadHash: "ph-undisp-stop",
+        eventPayloadEncrypted: "enc-undisp-stop",
+        messageId: "m-undisp-stop",
+        providerMessageId: "pm-undisp-stop",
+        rawTextEncrypted: "enc-STOP",
+        stopClassification: "explicit_stop",
+        optOutEmptyPayloadEncrypted: "enc-empty-optout",
+        optOutEmptyPayloadHash: canonicalEmptyHash,
+      });
+      assert.equal(res.outcome, "ingested");
+
+      const updatedAuth = await tx.getAuthorizationSnapshot("t1", "auth-undisp-1");
+      const updatedOp = await tx.getOperation("t1", "op-undisp-1");
+      const updatedOb = await tx.getOutboxById("t1", "ob-undisp-1");
+      const updatedAtt = await tx.getOperationAttempt("t1", "att-undisp-1");
+      const events = await tx.listOperationAttemptEvents("t1", "op-undisp-1");
+
+      assert.equal(updatedAuth?.status, "invalidated_before_dispatch");
+      assert.equal(updatedOp?.status, "cancelled");
+      assert.equal(updatedOb?.status, "cancelled");
+      assert.equal(updatedAtt?.outcome, "cancelled_before_dispatch");
+      assert.ok(updatedAtt?.completed_at);
+      assert.ok(updatedAtt?.error_code);
+      assert.ok(events.some((e) => e.event_type === "ATTEMPT_CANCELLED_BEFORE_DISPATCH"));
+    });
+  });
+
+  it("enforces account-aware receipt isolation, explicit precedence, and atomic conflict persistence", async () => {
+    const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
+
+    await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-rcpt-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-a1"],
+      });
+      await tx.createConversation({
+        id: "c-rcpt",
+        tenant_id: "t1",
+        ndr_id: "NDR-RCPT",
+        awb: "AWB-RCPT",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+      await tx.appendMessage({
+        id: "m-rcpt-a1",
+        tenant_id: "t1",
+        conversation_id: "c-rcpt",
+        direction: "outbound",
+        provider_message_id: "pm-shared-1",
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        delivery_status: "accepted",
+        raw_text_encrypted: "enc-a1-msg",
+      });
+
+      // 1) Receipt from wa_a2 with SAME provider_message_id must NOT correlate with wa_a1 message
+      const wrongAcct = await tx.recordDeliveryReceipt({
+        id: "r-wrong-acct",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        providerReceiptId: "pr-wrong-acct",
+        providerMessageId: "pm-shared-1",
+        status: "delivered",
+        payloadFingerprint: "fp-wa-a2",
+      });
+      assert.equal(wrongAcct.result, "inserted_unmatched");
+      assert.equal((await tx.getMessageById("t1", "m-rcpt-a1"))?.delivery_status, "accepted");
+
+      // 2) accepted -> failed with contradictory_or_ambiguous preserves accepted & records conflict
+      const ambFail = await tx.recordDeliveryReceipt({
+        id: "r-amb-fail",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-amb-fail",
+        providerMessageId: "pm-shared-1",
+        status: "failed",
+        failedSemantics: "contradictory_or_ambiguous",
+        payloadFingerprint: "fp-amb-fail",
+      });
+      assert.equal(ambFail.result, "conflict");
+      assert.equal((await tx.getMessageById("t1", "m-rcpt-a1"))?.delivery_status, "accepted");
+
+      // 3) accepted -> delivered -> read (monotonic forward)
+      const deliv = await tx.recordDeliveryReceipt({
+        id: "r-deliv",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-deliv",
+        providerMessageId: "pm-shared-1",
+        status: "delivered",
+        payloadFingerprint: "fp-deliv",
+      });
+      assert.equal(deliv.result, "inserted_matched");
+      assert.equal((await tx.getMessageById("t1", "m-rcpt-a1"))?.delivery_status, "delivered");
+
+      // 4) delivered -> failed preserves delivered & records conflict atomically
+      const failAfterDeliv = await tx.recordDeliveryReceipt({
+        id: "r-fail-after-deliv",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-fail-after-deliv",
+        providerMessageId: "pm-shared-1",
+        status: "failed",
+        failedSemantics: "definitive_delivery_failure",
+        payloadFingerprint: "fp-fail-after-deliv",
+      });
+      assert.equal(failAfterDeliv.result, "conflict");
+      assert.equal((await tx.getMessageById("t1", "m-rcpt-a1"))?.delivery_status, "delivered");
+
+      // 5) accepted -> failed with definitive_delivery_failure advances to failed, then later delivered conflicts
+      await tx.appendMessage({
+        id: "m-rcpt-fail",
+        tenant_id: "t1",
+        conversation_id: "c-rcpt",
+        direction: "outbound",
+        provider_message_id: "pm-fail-1",
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        delivery_status: "accepted",
+        raw_text_encrypted: "enc-fail-msg",
+      });
+      const defFail = await tx.recordDeliveryReceipt({
+        id: "r-def-fail",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-def-fail",
+        providerMessageId: "pm-fail-1",
+        status: "failed",
+        failedSemantics: "definitive_delivery_failure",
+        payloadFingerprint: "fp-def-fail",
+      });
+      assert.equal(defFail.result, "inserted_matched");
+      assert.equal((await tx.getMessageById("t1", "m-rcpt-fail"))?.delivery_status, "failed");
+      assert.equal(defFail.receipt.failed_semantics, "definitive_delivery_failure");
+
+      const lateDelivAfterFail = await tx.recordDeliveryReceipt({
+        id: "r-deliv-after-fail",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-deliv-after-fail",
+        providerMessageId: "pm-fail-1",
+        status: "delivered",
+        payloadFingerprint: "fp-deliv-after-fail",
+      });
+      assert.equal(lateDelivAfterFail.result, "conflict");
+      assert.equal((await tx.getMessageById("t1", "m-rcpt-fail"))?.delivery_status, "failed");
+
+      // 6) read -> failed is contradictory: preserve read and persist a conflict.
+      await tx.appendMessage({
+        id: "m-rcpt-read",
+        tenant_id: "t1",
+        conversation_id: "c-rcpt",
+        direction: "outbound",
+        provider_message_id: "pm-read-1",
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        delivery_status: "read",
+        raw_text_encrypted: "enc-read-msg",
+      });
+      const failAfterRead = await tx.recordDeliveryReceipt({
+        id: "r-fail-after-read",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-fail-after-read",
+        providerMessageId: "pm-read-1",
+        status: "failed",
+        failedSemantics: "definitive_delivery_failure",
+        payloadFingerprint: "fp-fail-after-read",
+      });
+      assert.equal(failAfterRead.result, "conflict");
+      assert.equal((await tx.getMessageById("t1", "m-rcpt-read"))?.delivery_status, "read");
+
+      // 7) failed -> accepted/delivered/read all preserve failed and persist conflicts.
+      await tx.appendMessage({
+        id: "m-rcpt-failed-terminal",
+        tenant_id: "t1",
+        conversation_id: "c-rcpt",
+        direction: "outbound",
+        provider_message_id: "pm-failed-terminal",
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        delivery_status: "failed",
+        raw_text_encrypted: "enc-failed-terminal",
+      });
+      for (const [suffix, receiptStatus] of [
+        ["accepted", "accepted"],
+        ["delivered", "delivered"],
+        ["read", "read"],
+      ] as const) {
+        const failedTerminal = await tx.recordDeliveryReceipt({
+          id: `r-failed-terminal-${suffix}`,
+          tenantId: "t1",
+          providerName: "whatsapp",
+          providerAccountId: "wa_a1",
+          providerReceiptId: `pr-failed-terminal-${suffix}`,
+          providerMessageId: "pm-failed-terminal",
+          status: receiptStatus,
+          payloadFingerprint: `fp-failed-terminal-${suffix}`,
+        });
+        assert.equal(failedTerminal.result, "conflict");
+        assert.equal(
+          (await tx.getMessageById("t1", "m-rcpt-failed-terminal"))?.delivery_status,
+          "failed"
+        );
+      }
+
+      // 8) Omitted failedSemantics defaults to ambiguous and is persisted for later correlation.
+      await tx.appendMessage({
+        id: "m-rcpt-amb-omitted",
+        tenant_id: "t1",
+        conversation_id: "c-rcpt",
+        direction: "outbound",
+        provider_message_id: "pm-amb-omitted",
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        delivery_status: "accepted",
+        raw_text_encrypted: "enc-amb-omitted",
+      });
+      const omittedSemantics = await tx.recordDeliveryReceipt({
+        id: "r-amb-omitted",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-amb-omitted",
+        providerMessageId: "pm-amb-omitted",
+        status: "failed",
+        payloadFingerprint: "fp-amb-omitted",
+      });
+      assert.equal(omittedSemantics.result, "conflict");
+      assert.equal(omittedSemantics.receipt.failed_semantics, "contradictory_or_ambiguous");
+      assert.equal(
+        (await tx.getMessageById("t1", "m-rcpt-amb-omitted"))?.delivery_status,
+        "accepted"
+      );
+
+      assert.equal((await tx.listDeliveryReceiptConflicts("t1", "whatsapp")).length, 8);
+    });
+  });
+
+  it("applies persisted receipt semantics during late correlation and rejects explicit-null account mismatch", async () => {
+    let clockMs = BASE_MS;
+    const store = new InMemoryConversationStore({ now: () => new Date(clockMs) });
+
+    await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-late-wa-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-a1"],
+      });
+      await tx.createConversation({
+        id: "c-late-receipt",
+        tenant_id: "t1",
+        ndr_id: "NDR-LATE-RECEIPT",
+        awb: "AWB-LATE-RECEIPT",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+      await tx.appendMessage({
+        id: "m-late-receipt",
+        tenant_id: "t1",
+        conversation_id: "c-late-receipt",
+        direction: "outbound",
+        provider_message_id: null,
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        delivery_status: "pending",
+        raw_text_encrypted: "enc-late-receipt",
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-late-receipt",
+        tenant_id: "t1",
+        conversation_id: "c-late-receipt",
+        kind: "outbound_message",
+        operation_id: null,
+        message_id: "m-late-receipt",
+        provider_idempotent: true,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date(BASE_MS).toISOString(),
+      });
+    });
+
+    // Worker A dispatches, then its lease expires. Worker B reclaims the outbox.
+    const claimA = await store.withTransaction((tx) =>
+      tx.claimOutboundMessageLeaseOnly({ tenantId: "t1", workerId: "late-A", leaseDurationMs: 5_000 })
+    );
+    assert.equal(claimA.status, "claimed");
+    if (claimA.status !== "claimed") return;
+    const auth = await store.withTransaction((tx) =>
+      tx.authorizeOutboundAttemptAtomic({
+        tenantId: "t1",
+        conversationId: "c-late-receipt",
+        messageId: "m-late-receipt",
+        outboxId: "ob-late-receipt",
+        attemptId: "att-late-receipt",
+        claim: { workerId: "late-A", leaseToken: claimA.outbox.lease_token },
+        payloadHash: "late-receipt-payload",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        requireAccountBinding: true,
+      })
+    );
+    assert.equal(auth.authorized, true);
+
+    const earlyFailed = await store.withTransaction((tx) =>
+      tx.recordDeliveryReceipt({
+        id: "r-late-ambiguous-failed",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-late-ambiguous-failed",
+        providerMessageId: "provider-late-receipt",
+        status: "failed",
+        payloadFingerprint: "late-failed-fingerprint",
+      })
+    );
+    assert.equal(earlyFailed.result, "inserted_unmatched");
+    assert.equal(earlyFailed.receipt.failed_semantics, "contradictory_or_ambiguous");
+    const earlyDelivered = await store.withTransaction((tx) =>
+      tx.recordDeliveryReceipt({
+        id: "r-late-delivered",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-late-delivered",
+        providerMessageId: "provider-late-receipt",
+        status: "delivered",
+        payloadFingerprint: "late-delivered-fingerprint",
+      })
+    );
+    assert.equal(earlyDelivered.result, "inserted_unmatched");
+    const earlyFailedAfterDelivery = await store.withTransaction((tx) =>
+      tx.recordDeliveryReceipt({
+        id: "r-late-failed-after-delivery",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-late-failed-after-delivery",
+        providerMessageId: "provider-late-receipt",
+        status: "failed",
+        failedSemantics: "definitive_delivery_failure",
+        payloadFingerprint: "late-failed-after-delivery-fingerprint",
+      })
+    );
+    assert.equal(earlyFailedAfterDelivery.result, "inserted_unmatched");
+
+    // Expire Worker A's lease and let Worker B reclaim it.
+    clockMs += 10_000;
+    const claimB = await store.withTransaction((tx) =>
+      tx.claimOutboundMessageLeaseOnly({ tenantId: "t1", workerId: "late-B", leaseDurationMs: 5_000 })
+    );
+    assert.equal(claimB.status, "claimed");
+    if (claimB.status !== "claimed") return;
+
+    const staleAccepted = await store.withTransaction((tx) =>
+      tx.recordOutboundAttemptResult({
+        tenantId: "t1",
+        attemptId: "att-late-receipt",
+        messageId: "m-late-receipt",
+        outboxId: "ob-late-receipt",
+        claim: { workerId: "late-A", leaseToken: claimA.outbox.lease_token },
+        resultCategory: "accepted",
+        providerName: "whatsapp",
+        providerMessageId: "provider-late-receipt",
+        responseReceivedAt: new Date(clockMs).toISOString(),
+      })
+    );
+    assert.equal(staleAccepted.applied, false);
+
+    const beforeMessage = await store.withTransaction((tx) => tx.getMessageById("t1", "m-late-receipt"));
+    const beforeAttempt = await store.withTransaction((tx) => tx.listOutboundAttempts("t1", "m-late-receipt"));
+    const beforeUnmatched = await store.withTransaction((tx) => tx.listUnmatchedDeliveryReceipts("t1", "whatsapp"));
+    await assert.rejects(
+      () =>
+        store.withTransaction((tx) =>
+          tx.correlateAcceptedOutboundAttempt({
+            tenantId: "t1",
+            attemptId: "att-late-receipt",
+            messageId: "m-late-receipt",
+            outboxId: "ob-late-receipt",
+            providerName: "whatsapp",
+            providerAccountId: null,
+          })
+        ),
+      /Provider account identity mismatch/
+    );
+    const afterMismatchMessage = await store.withTransaction((tx) => tx.getMessageById("t1", "m-late-receipt"));
+    const afterMismatchAttempt = await store.withTransaction((tx) => tx.listOutboundAttempts("t1", "m-late-receipt"));
+    const afterMismatchUnmatched = await store.withTransaction((tx) => tx.listUnmatchedDeliveryReceipts("t1", "whatsapp"));
+    assert.deepEqual(afterMismatchMessage, beforeMessage);
+    assert.deepEqual(afterMismatchAttempt, beforeAttempt);
+    assert.deepEqual(afterMismatchUnmatched, beforeUnmatched);
+
+    // Omitted providerAccountId inherits the persisted attempt account; it does not mean null.
+    const correlated = await store.withTransaction((tx) =>
+      tx.correlateAcceptedOutboundAttempt({
+        tenantId: "t1",
+        attemptId: "att-late-receipt",
+        messageId: "m-late-receipt",
+        outboxId: "ob-late-receipt",
+        providerName: "whatsapp",
+      })
+    );
+    assert.equal(correlated.correlated, true);
+    assert.deepEqual(correlated.correlatedReceiptIds, [
+      "r-late-ambiguous-failed",
+      "r-late-delivered",
+      "r-late-failed-after-delivery",
+    ]);
+    assert.equal(correlated.message.delivery_status, "delivered");
+    const receiptAfter = (await store.withTransaction((tx) => tx.listUnmatchedDeliveryReceipts("t1", "whatsapp")));
+    assert.equal(receiptAfter.length, 0);
+    const conflicts = await store.withTransaction((tx) => tx.listDeliveryReceiptConflicts("t1", "whatsapp"));
+    assert.equal(conflicts.length, 2);
+    assert.deepEqual(
+      conflicts.map((c) => c.provider_receipt_id).sort(),
+      ["pr-late-ambiguous-failed", "pr-late-failed-after-delivery"].sort()
+    );
+
+    // A separate late-correlation case proves definitive failed semantics survive persistence:
+    // failed advances accepted -> failed, and a subsequent read receipt conflicts without recovery.
+    await store.withTransaction(async (tx) => {
+      await tx.createConversation({
+        id: "c-late-definitive",
+        tenant_id: "t1",
+        ndr_id: "NDR-LATE-DEFINITIVE",
+        awb: "AWB-LATE-DEFINITIVE",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+      await tx.appendMessage({
+        id: "m-late-definitive",
+        tenant_id: "t1",
+        conversation_id: "c-late-definitive",
+        direction: "outbound",
+        provider_message_id: null,
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        delivery_status: "pending",
+        raw_text_encrypted: "enc-late-definitive",
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-late-definitive",
+        tenant_id: "t1",
+        conversation_id: "c-late-definitive",
+        kind: "outbound_message",
+        operation_id: null,
+        message_id: "m-late-definitive",
+        provider_idempotent: true,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date(clockMs).toISOString(),
+      });
+    });
+    const claimC = await store.withTransaction((tx) =>
+      tx.claimOutboundMessageLeaseOnly({ tenantId: "t1", workerId: "late-C", leaseDurationMs: 5_000 })
+    );
+    assert.equal(claimC.status, "claimed");
+    if (claimC.status !== "claimed") return;
+    const authDefinitive = await store.withTransaction((tx) =>
+      tx.authorizeOutboundAttemptAtomic({
+        tenantId: "t1",
+        conversationId: "c-late-definitive",
+        messageId: "m-late-definitive",
+        outboxId: "ob-late-definitive",
+        attemptId: "att-late-definitive",
+        claim: { workerId: "late-C", leaseToken: claimC.outbox.lease_token },
+        payloadHash: "late-definitive-payload",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        requireAccountBinding: true,
+      })
+    );
+    assert.equal(authDefinitive.authorized, true);
+    const earlyDefinitiveFailed = await store.withTransaction((tx) =>
+      tx.recordDeliveryReceipt({
+        id: "r-late-definitive-failed",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-late-definitive-failed",
+        providerMessageId: "provider-late-definitive",
+        status: "failed",
+        failedSemantics: "definitive_delivery_failure",
+        payloadFingerprint: "late-definitive-failed-fingerprint",
+      })
+    );
+    const earlyReadAfterFailure = await store.withTransaction((tx) =>
+      tx.recordDeliveryReceipt({
+        id: "r-late-read-after-failure",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-late-read-after-failure",
+        providerMessageId: "provider-late-definitive",
+        status: "read",
+        payloadFingerprint: "late-read-after-failure-fingerprint",
+      })
+    );
+    assert.equal(earlyDefinitiveFailed.result, "inserted_unmatched");
+    assert.equal(earlyDefinitiveFailed.receipt.failed_semantics, "definitive_delivery_failure");
+    assert.equal(earlyReadAfterFailure.result, "inserted_unmatched");
+
+    clockMs += 10_000;
+    const claimD = await store.withTransaction((tx) =>
+      tx.claimOutboundMessageLeaseOnly({ tenantId: "t1", workerId: "late-D", leaseDurationMs: 5_000 })
+    );
+    assert.equal(claimD.status, "claimed");
+    if (claimD.status !== "claimed") return;
+    const staleDefinitiveAccepted = await store.withTransaction((tx) =>
+      tx.recordOutboundAttemptResult({
+        tenantId: "t1",
+        attemptId: "att-late-definitive",
+        messageId: "m-late-definitive",
+        outboxId: "ob-late-definitive",
+        claim: { workerId: "late-C", leaseToken: claimC.outbox.lease_token },
+        resultCategory: "accepted",
+        providerName: "whatsapp",
+        providerMessageId: "provider-late-definitive",
+        responseReceivedAt: new Date(clockMs).toISOString(),
+      })
+    );
+    assert.equal(staleDefinitiveAccepted.applied, false);
+    const definitiveCorrelation = await store.withTransaction((tx) =>
+      tx.correlateAcceptedOutboundAttempt({
+        tenantId: "t1",
+        attemptId: "att-late-definitive",
+        messageId: "m-late-definitive",
+        outboxId: "ob-late-definitive",
+        providerName: "whatsapp",
+      })
+    );
+    assert.equal(definitiveCorrelation.message.delivery_status, "failed");
+    assert.deepEqual(definitiveCorrelation.correlatedReceiptIds, [
+      "r-late-definitive-failed",
+      "r-late-read-after-failure",
+    ]);
+    const lateDefinitiveConflicts = await store.withTransaction((tx) =>
+      tx.listDeliveryReceiptConflicts("t1", "whatsapp")
+    );
+    assert.ok(lateDefinitiveConflicts.some((c) => c.provider_receipt_id === "pr-late-read-after-failure"));
+  });
+
+  it("keeps account identity isolated when ordinary provider acceptance correlates early receipts", async () => {
+    const store = new InMemoryConversationStore({ now: () => new Date(BASE_MS) });
+    await store.withTransaction(async (tx) => {
+      await tx.createProviderAccountBinding({
+        id: "b-result-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        webhookSecretsEncrypted: ["enc-a1"],
+      });
+      await tx.createProviderAccountBinding({
+        id: "b-result-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        webhookSecretsEncrypted: ["enc-a2"],
+      });
+      await tx.createConversation({
+        id: "c-result-account",
+        tenant_id: "t1",
+        ndr_id: "NDR-RESULT-ACCOUNT",
+        awb: "AWB-RESULT-ACCOUNT",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+      await tx.appendMessage({
+        id: "m-result-account",
+        tenant_id: "t1",
+        conversation_id: "c-result-account",
+        direction: "outbound",
+        provider_message_id: null,
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        delivery_status: "pending",
+        raw_text_encrypted: "enc-result-account",
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-result-account",
+        tenant_id: "t1",
+        conversation_id: "c-result-account",
+        kind: "outbound_message",
+        operation_id: null,
+        message_id: "m-result-account",
+        provider_idempotent: true,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date(BASE_MS).toISOString(),
+      });
+
+      const foreignReceipt = await tx.recordDeliveryReceipt({
+        id: "r-result-wa-a2",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a2",
+        providerReceiptId: "pr-result-wa-a2",
+        providerMessageId: "provider-shared-across-accounts",
+        status: "read",
+        payloadFingerprint: "fp-result-wa-a2",
+      });
+      const earlyFailedReceipt = await tx.recordDeliveryReceipt({
+        id: "r-result-wa-a1-failed",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-result-wa-a1-failed",
+        providerMessageId: "provider-shared-across-accounts",
+        status: "failed",
+        payloadFingerprint: "fp-result-wa-a1-failed",
+      });
+      const matchingReceipt = await tx.recordDeliveryReceipt({
+        id: "r-result-wa-a1",
+        tenantId: "t1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-result-wa-a1",
+        providerMessageId: "provider-shared-across-accounts",
+        status: "delivered",
+        payloadFingerprint: "fp-result-wa-a1",
+      });
+      assert.equal(foreignReceipt.result, "inserted_unmatched");
+      assert.equal(earlyFailedReceipt.result, "inserted_unmatched");
+      assert.equal(earlyFailedReceipt.receipt.failed_semantics, "contradictory_or_ambiguous");
+      assert.equal(matchingReceipt.result, "inserted_unmatched");
+    });
+
+    const claim = await store.withTransaction((tx) =>
+      tx.claimOutboundMessageLeaseOnly({ tenantId: "t1", workerId: "result-worker", leaseDurationMs: 10_000 })
+    );
+    assert.equal(claim.status, "claimed");
+    if (claim.status !== "claimed") return;
+    const authorized = await store.withTransaction((tx) =>
+      tx.authorizeOutboundAttemptAtomic({
+        tenantId: "t1",
+        conversationId: "c-result-account",
+        messageId: "m-result-account",
+        outboxId: "ob-result-account",
+        attemptId: "att-result-account",
+        claim: { workerId: "result-worker", leaseToken: claim.outbox.lease_token },
+        payloadHash: "result-account-payload",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        requireAccountBinding: true,
+      })
+    );
+    assert.equal(authorized.authorized, true);
+    const accepted = await store.withTransaction((tx) =>
+      tx.recordOutboundAttemptResult({
+        tenantId: "t1",
+        attemptId: "att-result-account",
+        messageId: "m-result-account",
+        outboxId: "ob-result-account",
+        claim: { workerId: "result-worker", leaseToken: claim.outbox.lease_token },
+        resultCategory: "accepted",
+        providerName: "whatsapp",
+        providerMessageId: "provider-shared-across-accounts",
+        responseReceivedAt: new Date(BASE_MS + 100).toISOString(),
+      })
+    );
+    assert.equal(accepted.applied, true);
+    assert.deepEqual(accepted.correlatedReceiptIds, ["r-result-wa-a1-failed", "r-result-wa-a1"]);
+    assert.equal((await store.withTransaction((tx) => tx.getMessageById("t1", "m-result-account")))?.delivery_status, "delivered");
+    const unmatched = await store.withTransaction((tx) => tx.listUnmatchedDeliveryReceipts("t1", "whatsapp"));
+    assert.equal(unmatched.length, 1);
+    assert.equal(unmatched[0].id, "r-result-wa-a2");
+    assert.equal(unmatched[0].provider_account_id, "wa_a2");
+    const conflicts = await store.withTransaction((tx) => tx.listDeliveryReceiptConflicts("t1", "whatsapp"));
+    assert.equal(conflicts.length, 1);
+    assert.equal(conflicts[0].provider_receipt_id, "pr-result-wa-a1-failed");
+    assert.equal(conflicts[0].provider_account_id, "wa_a1");
   });
 });

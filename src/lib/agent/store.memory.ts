@@ -14,6 +14,8 @@ import {
   ConversationRoutingConflictError,
   PayloadIntegrityConflictError,
   PersistenceInvariantError,
+  PROVIDER_ACCOUNT_ID_RE,
+  PROVIDER_NAME_RE,
   TimelinePayloadSchemas,
   evaluateExplicitRefusal,
   type ActionAuthorizationSnapshot,
@@ -29,6 +31,9 @@ import {
   type ExternalResultCategory,
   type OutboundDeliveryStatus,
   type OutboundProviderAttemptRecord,
+  type MessageIntegrityConflictAuditEvent,
+  type MessageIntegrityConflictRecord,
+  type ProviderAccountBindingRecord,
   type ProviderDeliveryReceiptRecord,
   type DeliveryReceiptConflictRecord,
   type ReadBackObservationRecord,
@@ -63,6 +68,79 @@ function clone<T>(value: T): T {
   return structuredClone(value);
 }
 
+type ReceiptPrecedenceAction = "advance" | "preserve" | "conflict";
+
+/**
+ * The single delivery-receipt precedence policy used by direct receipt ingestion,
+ * ordinary provider acceptance, and late accepted-attempt reconciliation.
+ * Keep this deterministic and side-effect-free apart from the supplied message.
+ */
+function applyReceiptPrecedence(
+  message: MessageRecord,
+  receipt: ProviderDeliveryReceiptRecord
+): ReceiptPrecedenceAction {
+  const current = message.delivery_status ?? "pending";
+  let action: ReceiptPrecedenceAction = "preserve";
+
+  if (
+    current === "pending" ||
+    current === "retry_pending" ||
+    current === "in_flight" ||
+    current === "unknown"
+  ) {
+    action = "advance";
+  } else if (current === "accepted") {
+    if (receipt.status === "delivered" || receipt.status === "read") {
+      action = "advance";
+    } else if (receipt.status === "failed") {
+      action = receipt.failed_semantics === "definitive_delivery_failure" ? "advance" : "conflict";
+    }
+  } else if (current === "delivered") {
+    if (receipt.status === "read") action = "advance";
+    else if (receipt.status === "failed") action = "conflict";
+    // delivered -> accepted is intentionally a no-conflict preserve.
+  } else if (current === "read") {
+    if (receipt.status === "failed") action = "conflict";
+    // read -> accepted is intentionally a no-conflict preserve.
+  } else if (current === "failed") {
+    if (receipt.status === "accepted" || receipt.status === "delivered" || receipt.status === "read") {
+      action = "conflict";
+    }
+  }
+  // cancelled and same-state receipts are preserved without conflict.
+
+  if (action === "advance") {
+    const timestamp = receipt.occurred_at ?? receipt.received_at;
+    message.delivery_status = receipt.status;
+    if (receipt.status === "accepted") message.accepted_at = message.accepted_at ?? timestamp;
+    if (receipt.status === "delivered") message.delivered_at = timestamp;
+    if (receipt.status === "read") message.read_at = timestamp;
+    if (receipt.status === "failed") message.last_error_code = receipt.safe_error_code ?? null;
+    message.version = (message.version ?? 1) + 1;
+  }
+
+  return action;
+}
+
+function addDeliveryReceiptStateConflict(
+  conflicts: Map<string, DeliveryReceiptConflictRecord>,
+  receipt: ProviderDeliveryReceiptRecord,
+  previousStatus: OutboundDeliveryStatus,
+  receivedAt: string
+): void {
+  const conflictId = `${receipt.id}:state_conflict:${conflicts.size + 1}`;
+  conflicts.set(conflictId, {
+    id: conflictId,
+    tenant_id: receipt.tenant_id,
+    provider_name: receipt.provider_name,
+    provider_account_id: receipt.provider_account_id ?? null,
+    provider_receipt_id: receipt.provider_receipt_id,
+    original_fingerprint: previousStatus,
+    conflicting_fingerprint: receipt.status,
+    received_at: receivedAt,
+  });
+}
+
 export class InMemoryConversationStore implements ConversationStore {
   private conversations = new Map<string, PersistedConversation>();
   private inbox = new Map<string, InboxEventRecord>();
@@ -82,6 +160,11 @@ export class InMemoryConversationStore implements ConversationStore {
   private outboundAttempts = new Map<string, OutboundProviderAttemptRecord>();
   private deliveryReceipts = new Map<string, ProviderDeliveryReceiptRecord>();
   private deliveryReceiptConflicts = new Map<string, DeliveryReceiptConflictRecord>();
+  private providerAccountBindings = new Map<string, ProviderAccountBindingRecord>();
+  private messageIntegrityConflicts = new Map<string, MessageIntegrityConflictRecord>();
+  private messageIntegrityConflictAuditEvents: MessageIntegrityConflictAuditEvent[] = [];
+  private inboxV2Dedupe = new Map<string, string>();
+  private inboxEventToMessageId = new Map<string, string>();
   private outbox = new Map<string, OutboxEventRecord>();
   private reminders = new Map<string, ReminderJobRecord>();
   private timeline: TimelineEventRecord[] = [];
@@ -125,6 +208,11 @@ export class InMemoryConversationStore implements ConversationStore {
       outboundAttempts: clone(this.outboundAttempts),
       deliveryReceipts: clone(this.deliveryReceipts),
       deliveryReceiptConflicts: clone(this.deliveryReceiptConflicts),
+      providerAccountBindings: clone(this.providerAccountBindings),
+      messageIntegrityConflicts: clone(this.messageIntegrityConflicts),
+      messageIntegrityConflictAuditEvents: clone(this.messageIntegrityConflictAuditEvents),
+      inboxV2Dedupe: clone(this.inboxV2Dedupe),
+      inboxEventToMessageId: clone(this.inboxEventToMessageId),
       outbox: clone(this.outbox),
       reminders: clone(this.reminders),
       timeline: clone(this.timeline),
@@ -151,6 +239,11 @@ export class InMemoryConversationStore implements ConversationStore {
       this.outboundAttempts = snap.outboundAttempts;
       this.deliveryReceipts = snap.deliveryReceipts;
       this.deliveryReceiptConflicts = snap.deliveryReceiptConflicts;
+      this.providerAccountBindings = snap.providerAccountBindings;
+      this.messageIntegrityConflicts = snap.messageIntegrityConflicts;
+      this.messageIntegrityConflictAuditEvents = snap.messageIntegrityConflictAuditEvents;
+      this.inboxV2Dedupe = snap.inboxV2Dedupe;
+      this.inboxEventToMessageId = snap.inboxEventToMessageId;
       this.outbox = snap.outbox;
       this.reminders = snap.reminders;
       this.timeline = snap.timeline;
@@ -3016,11 +3109,14 @@ export class InMemoryConversationStore implements ConversationStore {
         payloadHash,
         expectedMessageVersion,
         providerName,
+        providerAccountId,
+        requireAccountBinding,
         providerSupportsIdempotency,
         idempotencyKey,
         idempotencyRetentionExpiresAt,
       }) => {
-        // Global lock order: conversation -> message -> outbox
+        // Global lock order (Stage 3D-4A Rev 4):
+        // provider_account_binding (1) -> conversation (2) -> outbox (5) -> message (6)
         const nowMs = this.nowFn().getTime();
         const ts = new Date(nowMs).toISOString();
         const conv = this.conversations.get(conversationId);
@@ -3037,6 +3133,42 @@ export class InMemoryConversationStore implements ConversationStore {
           msg.direction !== "outbound"
         ) {
           return { authorized: false as const, reason: "MESSAGE_NOT_FOUND" };
+        }
+
+        // Enforce provider_account_id immutability and active binding.
+        // Never silently bind a legacy message (msg.provider_account_id === null) from caller input.
+        const msgAccountId = msg.provider_account_id ?? null;
+        if (requireAccountBinding && msgAccountId === null) {
+          return { authorized: false as const, reason: "MISSING_PROVIDER_ACCOUNT_ID" };
+        }
+        if (providerAccountId !== undefined && providerAccountId !== null) {
+          if (!PROVIDER_ACCOUNT_ID_RE.test(providerAccountId)) {
+            return { authorized: false as const, reason: "INVALID_PROVIDER_ACCOUNT_ID" };
+          }
+          if (msgAccountId === null) {
+            return { authorized: false as const, reason: "MESSAGE_MISSING_PROVIDER_ACCOUNT" };
+          }
+          if (msgAccountId !== providerAccountId) {
+            return { authorized: false as const, reason: "PROVIDER_ACCOUNT_MISMATCH" };
+          }
+        }
+        const resolvedAccountId = msgAccountId;
+        if (resolvedAccountId !== null) {
+          if (!PROVIDER_ACCOUNT_ID_RE.test(resolvedAccountId)) {
+            return { authorized: false as const, reason: "INVALID_PROVIDER_ACCOUNT_ID" };
+          }
+          const msgProv = msg.provider_name ?? providerName ?? "";
+          if (!PROVIDER_NAME_RE.test(msgProv)) {
+            return { authorized: false as const, reason: "INVALID_PROVIDER_NAME" };
+          }
+          const bindingKey = `${msgProv}:${resolvedAccountId}`;
+          const binding = this.providerAccountBindings.get(bindingKey);
+          if (!binding || binding.tenant_id !== tenantId || binding.provider_name !== msgProv) {
+            return { authorized: false as const, reason: "PROVIDER_ACCOUNT_NOT_FOUND" };
+          }
+          if (!binding.active) {
+            return { authorized: false as const, reason: "PROVIDER_ACCOUNT_DISABLED" };
+          }
         }
         if (
           !evt ||
@@ -3158,6 +3290,7 @@ export class InMemoryConversationStore implements ConversationStore {
           safe_error_code: null,
           response_received_at: null,
           provider_name: resolvedProvider,
+          provider_account_id: resolvedAccountId,
           provider_supports_idempotency: persistedSupportsIdemp,
           idempotency_key: persistedKey,
           idempotency_retention_expires_at: persistedRetention,
@@ -3207,6 +3340,13 @@ export class InMemoryConversationStore implements ConversationStore {
         if (pName !== attempt.provider_name || (msg.provider_name && msg.provider_name !== pName)) {
           throw new PersistenceInvariantError("Provider identity mismatch for outbound attempt result");
         }
+        const pAcct = attempt.provider_account_id ?? null;
+        if (
+          (msg.provider_account_id ?? null) !== pAcct ||
+          (pAcct !== null && !PROVIDER_ACCOUNT_ID_RE.test(pAcct))
+        ) {
+          throw new PersistenceInvariantError("Provider account identity mismatch for outbound attempt result");
+        }
 
         attempt.result_category = resultCategory;
         attempt.provider_message_id = providerMessageId ?? null;
@@ -3231,16 +3371,23 @@ export class InMemoryConversationStore implements ConversationStore {
               other.id !== msg.id &&
               other.tenant_id === tenantId &&
               (other.provider_name ?? "default") === pName &&
+              (other.provider_account_id ?? null) === pAcct &&
               other.provider_message_id === providerMessageId
             ) {
               throw new PersistenceInvariantError(
-                "Duplicate (tenant_id, provider_name, provider_message_id)"
+                "Duplicate (tenant_id, provider_name, provider_account_id, provider_message_id)"
               );
             }
           }
           msg.provider_name = pName;
           msg.provider_message_id = providerMessageId;
-          msg.delivery_status = "accepted";
+          if (
+            msg.delivery_status !== "delivered" &&
+            msg.delivery_status !== "read" &&
+            msg.delivery_status !== "failed"
+          ) {
+            msg.delivery_status = "accepted";
+          }
           msg.accepted_at = msg.accepted_at ?? responseReceivedAt;
           msg.version = (msg.version ?? 1) + 1;
           evt.status = "sent";
@@ -3248,31 +3395,28 @@ export class InMemoryConversationStore implements ConversationStore {
           evt.lease_expires_at = null;
           evt.updated_at = ts;
 
-          const rank: Record<OutboundDeliveryStatus, number> = {
-            pending: 0,
-            retry_pending: 0,
-            cancelled: 0,
-            in_flight: 1,
-            unknown: 1,
-            failed: 2,
-            accepted: 3,
-            delivered: 4,
-            read: 5,
-          };
           for (const rec of this.deliveryReceipts.values()) {
             if (
               rec.tenant_id === tenantId &&
               rec.provider_name === pName &&
+              (rec.provider_account_id ?? null) === pAcct &&
               rec.provider_message_id === providerMessageId &&
               rec.correlation_state === "unmatched"
             ) {
               rec.message_id = msg.id;
-              rec.correlation_state = "matched";
               correlatedReceiptIds.push(rec.id);
-              if (rank[rec.status] > rank[msg.delivery_status ?? "pending"]) {
-                msg.delivery_status = rec.status;
-                if (rec.status === "delivered") msg.delivered_at = rec.occurred_at ?? rec.received_at;
-                if (rec.status === "read") msg.read_at = rec.occurred_at ?? rec.received_at;
+              const previousStatus = msg.delivery_status ?? "pending";
+              const action = applyReceiptPrecedence(msg, rec);
+              if (action === "conflict") {
+                rec.correlation_state = "conflict";
+                addDeliveryReceiptStateConflict(
+                  this.deliveryReceiptConflicts,
+                  rec,
+                  previousStatus,
+                  ts
+                );
+              } else {
+                rec.correlation_state = "matched";
               }
             }
           }
@@ -3380,20 +3524,52 @@ export class InMemoryConversationStore implements ConversationStore {
         id,
         tenantId,
         providerName,
+        providerAccountId,
         providerReceiptId,
         providerMessageId,
         status,
+        failedSemantics,
         payloadFingerprint,
         occurredAt,
         errorCode,
       }) => {
+        const acctId = providerAccountId ?? null;
+        if (acctId !== null && !PROVIDER_ACCOUNT_ID_RE.test(acctId)) {
+          throw new PersistenceInvariantError(
+            "providerAccountId must match /^[a-z0-9][a-z0-9_-]{0,63}$/"
+          );
+        }
+        if (
+          failedSemantics !== undefined &&
+          failedSemantics !== "definitive_delivery_failure" &&
+          failedSemantics !== "contradictory_or_ambiguous"
+        ) {
+          throw new PersistenceInvariantError("Invalid failedSemantics value");
+        }
+        if (failedSemantics !== undefined && status !== "failed") {
+          throw new PersistenceInvariantError("failedSemantics is only valid for failed delivery receipts");
+        }
+        const persistedFailedSemantics =
+          status === "failed"
+            ? failedSemantics ?? "contradictory_or_ambiguous"
+            : undefined;
         for (const existing of this.deliveryReceipts.values()) {
           if (
             existing.tenant_id === tenantId &&
             existing.provider_name === providerName &&
+            (existing.provider_account_id ?? null) === acctId &&
             existing.provider_receipt_id === providerReceiptId
           ) {
-            if (existing.payload_fingerprint === payloadFingerprint) {
+            const existingFailedSemantics =
+              existing.status === "failed"
+                ? existing.failed_semantics ?? "contradictory_or_ambiguous"
+                : undefined;
+            if (
+              existing.payload_fingerprint === payloadFingerprint &&
+              existing.provider_message_id === providerMessageId &&
+              existing.status === status &&
+              existingFailedSemantics === persistedFailedSemantics
+            ) {
               return { result: "duplicate_idempotent" as const, receipt: clone(existing) };
             }
             const conflictId = `${id}:conflict:${this.deliveryReceiptConflicts.size + 1}`;
@@ -3401,6 +3577,7 @@ export class InMemoryConversationStore implements ConversationStore {
               id: conflictId,
               tenant_id: tenantId,
               provider_name: providerName,
+              provider_account_id: acctId,
               provider_receipt_id: providerReceiptId,
               original_fingerprint: existing.payload_fingerprint,
               conflicting_fingerprint: payloadFingerprint,
@@ -3415,6 +3592,7 @@ export class InMemoryConversationStore implements ConversationStore {
           if (
             m.tenant_id === tenantId &&
             (m.provider_name ?? "default") === providerName &&
+            (m.provider_account_id ?? null) === acctId &&
             m.provider_message_id === providerMessageId
           ) {
             matchedMsg = m;
@@ -3425,10 +3603,12 @@ export class InMemoryConversationStore implements ConversationStore {
           id,
           tenant_id: tenantId,
           provider_name: providerName,
+          provider_account_id: acctId,
           provider_receipt_id: providerReceiptId,
           provider_message_id: providerMessageId,
           message_id: matchedMsg?.id ?? null,
           status,
+          ...(persistedFailedSemantics ? { failed_semantics: persistedFailedSemantics } : {}),
           payload_fingerprint: payloadFingerprint,
           correlation_state: matchedMsg ? "matched" : "unmatched",
           occurred_at: occurredAt ?? null,
@@ -3438,25 +3618,17 @@ export class InMemoryConversationStore implements ConversationStore {
         this.deliveryReceipts.set(record.id, record);
 
         if (matchedMsg) {
-          const rank: Record<OutboundDeliveryStatus, number> = {
-            pending: 0,
-            retry_pending: 0,
-            cancelled: 0,
-            in_flight: 1,
-            unknown: 1,
-            failed: 2,
-            accepted: 3,
-            delivered: 4,
-            read: 5,
-          };
-          const currentRank = rank[matchedMsg.delivery_status ?? "pending"];
-          if (rank[status] > currentRank) {
-            matchedMsg.delivery_status = status;
-            if (status === "accepted") matchedMsg.accepted_at = matchedMsg.accepted_at ?? occurredAt ?? ts;
-            if (status === "delivered") matchedMsg.delivered_at = occurredAt ?? ts;
-            if (status === "read") matchedMsg.read_at = occurredAt ?? ts;
-            if (status === "failed") matchedMsg.last_error_code = errorCode ?? null;
-            matchedMsg.version = (matchedMsg.version ?? 1) + 1;
+          const previousStatus = matchedMsg.delivery_status ?? "pending";
+          const action = applyReceiptPrecedence(matchedMsg, record);
+          if (action === "conflict") {
+            record.correlation_state = "conflict";
+            addDeliveryReceiptStateConflict(
+              this.deliveryReceiptConflicts,
+              record,
+              previousStatus,
+              ts
+            );
+            return { result: "conflict" as const, receipt: clone(record) };
           }
           return { result: "inserted_matched" as const, receipt: clone(record) };
         }
@@ -3490,13 +3662,15 @@ export class InMemoryConversationStore implements ConversationStore {
         return out;
       },
 
-      correlateAcceptedOutboundAttempt: async ({
-        tenantId,
-        attemptId,
-        messageId,
-        outboxId,
-        providerName,
-      }) => {
+      correlateAcceptedOutboundAttempt: async (params) => {
+        const {
+          tenantId,
+          attemptId,
+          messageId,
+          outboxId,
+          providerName,
+          providerAccountId,
+        } = params;
         const attempt = this.outboundAttempts.get(attemptId);
         if (
           !attempt ||
@@ -3516,8 +3690,22 @@ export class InMemoryConversationStore implements ConversationStore {
         }
         const ts = nowIso();
         const pName = providerName ?? attempt.provider_name;
+        // An omitted account means legacy callers inherit the persisted attempt account.
+        // An explicitly supplied null is an actual identity and must not fall back.
+        const pAcct = providerAccountId !== undefined
+          ? providerAccountId
+          : attempt.provider_account_id ?? null;
+        if (pAcct !== null && !PROVIDER_ACCOUNT_ID_RE.test(pAcct)) {
+          throw new PersistenceInvariantError("Invalid provider account identity for outbound attempt correlation");
+        }
         if (pName !== attempt.provider_name || (msg.provider_name && msg.provider_name !== pName)) {
           throw new PersistenceInvariantError("Provider identity mismatch for outbound attempt correlation");
+        }
+        if (
+          (attempt.provider_account_id ?? null) !== pAcct ||
+          (msg.provider_account_id ?? null) !== pAcct
+        ) {
+          throw new PersistenceInvariantError("Provider account identity mismatch for outbound attempt correlation");
         }
         if (
           msg.provider_message_id !== null &&
@@ -3532,10 +3720,11 @@ export class InMemoryConversationStore implements ConversationStore {
             other.id !== msg.id &&
             other.tenant_id === tenantId &&
             (other.provider_name ?? "default") === pName &&
+            (other.provider_account_id ?? null) === pAcct &&
             other.provider_message_id === attempt.provider_message_id
           ) {
             throw new PersistenceInvariantError(
-              "Duplicate (tenant_id, provider_name, provider_message_id)"
+              "Duplicate (tenant_id, provider_name, provider_account_id, provider_message_id)"
             );
           }
         }
@@ -3543,10 +3732,7 @@ export class InMemoryConversationStore implements ConversationStore {
 
         msg.provider_name = pName;
         msg.provider_message_id = attempt.provider_message_id;
-        if (
-          msg.delivery_status !== "delivered" &&
-          msg.delivery_status !== "read"
-        ) {
+        if (msg.delivery_status !== "delivered" && msg.delivery_status !== "read" && msg.delivery_status !== "failed") {
           msg.delivery_status = "accepted";
         }
         msg.accepted_at = msg.accepted_at ?? attempt.response_received_at ?? ts;
@@ -3559,31 +3745,29 @@ export class InMemoryConversationStore implements ConversationStore {
           evt.updated_at = ts;
         }
 
-        const rank: Record<OutboundDeliveryStatus, number> = {
-          pending: 0,
-          retry_pending: 0,
-          cancelled: 0,
-          in_flight: 1,
-          unknown: 1,
-          failed: 2,
-          accepted: 3,
-          delivered: 4,
-          read: 5,
-        };
         for (const rec of this.deliveryReceipts.values()) {
           if (
             rec.tenant_id === tenantId &&
             rec.provider_name === pName &&
+            (rec.provider_account_id ?? null) === pAcct &&
             rec.provider_message_id === attempt.provider_message_id &&
             rec.correlation_state === "unmatched"
           ) {
             rec.message_id = msg.id;
             rec.correlation_state = "matched";
             correlatedReceiptIds.push(rec.id);
-            if (rank[rec.status] > rank[msg.delivery_status ?? "pending"]) {
-              msg.delivery_status = rec.status;
-              if (rec.status === "delivered") msg.delivered_at = rec.occurred_at ?? rec.received_at;
-              if (rec.status === "read") msg.read_at = rec.occurred_at ?? rec.received_at;
+            const previousStatus = msg.delivery_status ?? "accepted";
+            const action = applyReceiptPrecedence(msg, rec);
+            if (action === "conflict") {
+              rec.correlation_state = "conflict";
+              addDeliveryReceiptStateConflict(
+                this.deliveryReceiptConflicts,
+                rec,
+                previousStatus,
+                ts
+              );
+            } else {
+              rec.correlation_state = "matched";
             }
           }
         }
@@ -3696,6 +3880,776 @@ export class InMemoryConversationStore implements ConversationStore {
           cancelledOutboxIds,
           cancelledReminderIds,
           suppressedInFlightMessageIds,
+        };
+      },
+
+      // ---------------------------------------------------------------------
+      // Stage 3D-4A-2: Account-aware inbox deduplication & integrity conflicts
+      // ---------------------------------------------------------------------
+      insertInboxEventV2: async (event) => {
+        if (!event.id.trim()) {
+          throw new PersistenceInvariantError("event.id must be non-empty");
+        }
+        if (!event.tenant_id.trim()) {
+          throw new PersistenceInvariantError("tenant_id must be non-empty");
+        }
+        if (!event.canonical_event_id.trim()) {
+          throw new PersistenceInvariantError("canonical_event_id must be non-empty");
+        }
+        if (!event.payload_hash.trim()) {
+          throw new PersistenceInvariantError("payload_hash must be non-empty");
+        }
+        if (!PROVIDER_NAME_RE.test(event.provider_name)) {
+          throw new PersistenceInvariantError(
+            "provider_name must match /^[a-z0-9][a-z0-9_-]{0,63}$/"
+          );
+        }
+        if (!PROVIDER_ACCOUNT_ID_RE.test(event.provider_account_id)) {
+          throw new PersistenceInvariantError(
+            "provider_account_id must match /^[a-z0-9][a-z0-9_-]{0,63}$/"
+          );
+        }
+        const binding = this.providerAccountBindings.get(
+          `${event.provider_name}:${event.provider_account_id}`
+        );
+        if (
+          !binding ||
+          binding.tenant_id !== event.tenant_id ||
+          binding.provider_name !== event.provider_name ||
+          binding.provider_account_id !== event.provider_account_id
+        ) {
+          throw new PersistenceInvariantError(
+            "Provider account binding not found or tenant/provider mismatch"
+          );
+        }
+        if (!binding.active) {
+          throw new PersistenceInvariantError("Provider account binding is inactive");
+        }
+        if (event.conversation_id !== null) {
+          assertConversationForTenant(event.tenant_id, event.conversation_id);
+        }
+        const dedupeKey = JSON.stringify([
+          event.tenant_id,
+          event.provider_name,
+          event.provider_account_id,
+          event.event_type,
+          event.canonical_event_id,
+        ]);
+        const existingId = this.inboxV2Dedupe.get(dedupeKey);
+        if (existingId) {
+          const existing = this.inbox.get(existingId);
+          if (!existing) {
+            throw new PersistenceInvariantError("Inbox dedupe index points to missing record");
+          }
+          if (existing.payload_hash === event.payload_hash) {
+            return { outcome: "duplicate_idempotent" as const, record: clone(existing) };
+          }
+          // Same canonical key with different payload hash -> durable conflict, never overwrite original
+          for (const c of this.messageIntegrityConflicts.values()) {
+            if (
+              c.tenant_id === event.tenant_id &&
+              c.provider_name === event.provider_name &&
+              c.provider_account_id === event.provider_account_id &&
+              c.event_type === event.event_type &&
+              c.canonical_event_id === event.canonical_event_id &&
+              c.conflicting_fingerprint === event.payload_hash
+            ) {
+              return {
+                outcome: "integrity_conflict" as const,
+                original: clone(existing),
+                conflict: clone(c),
+              };
+            }
+          }
+          const conflictId = `mic:${event.id}:${this.messageIntegrityConflicts.size + 1}`;
+          const conflict: MessageIntegrityConflictRecord = {
+            id: conflictId,
+            tenant_id: event.tenant_id,
+            provider_name: event.provider_name,
+            provider_account_id: event.provider_account_id,
+            event_type: event.event_type,
+            canonical_event_id: event.canonical_event_id,
+            original_inbox_event_id: existing.id,
+            conflicting_event_id: event.id,
+            original_fingerprint: existing.payload_hash,
+            conflicting_fingerprint: event.payload_hash,
+            conflicting_payload_encrypted: event.event_payload_encrypted ?? null,
+            detected_at: nowIso(),
+            resolution_status: "unresolved",
+            resolved_by: null,
+            resolved_at: null,
+            resolution_note: null,
+          };
+          this.messageIntegrityConflicts.set(conflict.id, conflict);
+          return {
+            outcome: "integrity_conflict" as const,
+            original: clone(existing),
+            conflict: clone(conflict),
+          };
+        }
+
+        assertUniqueId(this.inbox, event.id, "inbox_event");
+        const ts = nowIso();
+        const rec: InboxEventRecord = {
+          ...event,
+          provider_name: event.provider_name,
+          provider_account_id: event.provider_account_id,
+          processing_owner: null,
+          processing_token: 0,
+          processing_lease_expires_at: null,
+          processing_attempts: 0,
+          max_processing_attempts: 3,
+          next_retry_at: null,
+          last_error_code: null,
+          received_at: event.received_at ?? ts,
+          processed_at: null,
+          processing_status: "received",
+        };
+        this.inbox.set(rec.id, rec);
+        this.inboxV2Dedupe.set(dedupeKey, rec.id);
+        return { outcome: "inserted" as const, record: clone(rec) };
+      },
+
+      listMessageIntegrityConflicts: async (tenantId, providerName, providerAccountId) => {
+        const out: MessageIntegrityConflictRecord[] = [];
+        for (const c of this.messageIntegrityConflicts.values()) {
+          if (
+            c.tenant_id === tenantId &&
+            (providerName === undefined || c.provider_name === providerName) &&
+            (providerAccountId === undefined || c.provider_account_id === providerAccountId)
+          ) {
+            out.push(clone(c));
+          }
+        }
+        return out;
+      },
+
+      resolveMessageIntegrityConflict: async ({
+        tenantId,
+        conflictId,
+        resolutionStatus,
+        resolvedBy,
+        resolutionNote,
+      }) => {
+        if (!resolvedBy.trim()) {
+          throw new PersistenceInvariantError("resolvedBy is required to resolve an integrity conflict");
+        }
+        if (!resolutionNote.trim()) {
+          throw new PersistenceInvariantError("resolutionNote is required to resolve an integrity conflict");
+        }
+        const rec = this.messageIntegrityConflicts.get(conflictId);
+        if (!rec || rec.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Message integrity conflict not found for tenant");
+        }
+        if (rec.resolution_status !== "unresolved") {
+          throw new PersistenceInvariantError("Message integrity conflict is already resolved");
+        }
+        const ts = nowIso();
+        rec.resolution_status = resolutionStatus;
+        rec.resolved_by = resolvedBy;
+        rec.resolved_at = ts;
+        rec.resolution_note = resolutionNote;
+        this.messageIntegrityConflictAuditEvents.push({
+          id: `mica:${conflictId}:${this.messageIntegrityConflictAuditEvents.length + 1}`,
+          conflict_id: conflictId,
+          tenant_id: tenantId,
+          operator_id: resolvedBy,
+          resolution_status: resolutionStatus,
+          resolved_at: ts,
+          resolution_note: resolutionNote,
+        });
+        return clone(rec);
+      },
+
+      listMessageIntegrityConflictAuditEvents: async (tenantId, conflictId) => {
+        return this.messageIntegrityConflictAuditEvents
+          .filter(
+            (e) =>
+              e.tenant_id === tenantId &&
+              (conflictId === undefined || e.conflict_id === conflictId)
+          )
+          .map((e) => clone(e));
+      },
+
+      // ---------------------------------------------------------------------
+      // Stage 3D-4A-3: Atomic synchronous inbound ingestion + control withdrawal
+      // Global lock order (Rev 4):
+      //   1. provider_account_binding
+      //   2. conversation
+      //   3. operation
+      //   4. authorization
+      //   5. outbox
+      //   6. message
+      //   7. reminder
+      //   8. confirmation
+      //   9. inbox
+      // In-memory store serializes via mutex; PostgreSQL MUST SELECT ... FOR UPDATE
+      // in this exact slot order.
+      // ---------------------------------------------------------------------
+      ingestInboundMessageWithControlAtomic: async ({
+        tenantId,
+        conversationId,
+        providerName,
+        providerAccountId,
+        providerConversationId,
+        inboxEventId,
+        canonicalEventId,
+        payloadHash,
+        eventPayloadEncrypted,
+        messageId,
+        providerMessageId,
+        rawTextEncrypted,
+        stopClassification,
+        optOutEmptyPayloadEncrypted,
+        optOutEmptyPayloadHash,
+        timelineEventId,
+      }) => {
+        if (!tenantId.trim() || !conversationId.trim()) {
+          throw new PersistenceInvariantError("tenantId and conversationId are required");
+        }
+        if (!providerConversationId.trim()) {
+          throw new PersistenceInvariantError("providerConversationId is required");
+        }
+        if (!inboxEventId.trim() || !canonicalEventId.trim() || !payloadHash.trim()) {
+          throw new PersistenceInvariantError("inboxEventId, canonicalEventId, and payloadHash are required");
+        }
+        if (!messageId.trim() || !providerMessageId.trim()) {
+          throw new PersistenceInvariantError("messageId and providerMessageId are required");
+        }
+        if (!PROVIDER_NAME_RE.test(providerName) || !PROVIDER_ACCOUNT_ID_RE.test(providerAccountId)) {
+          throw new PersistenceInvariantError("Invalid providerName or providerAccountId");
+        }
+        if (stopClassification === "explicit_stop") {
+          const expectedEmptyHash =
+            "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"; // sha256("{}")
+          if (
+            !optOutEmptyPayloadEncrypted?.trim() ||
+            !optOutEmptyPayloadHash?.trim()
+          ) {
+            throw new PersistenceInvariantError(
+              "optOutEmptyPayloadEncrypted and optOutEmptyPayloadHash are required for explicit_stop"
+            );
+          }
+          if (optOutEmptyPayloadHash !== expectedEmptyHash) {
+            throw new PersistenceInvariantError(
+              "optOutEmptyPayloadHash must equal sha256('{}')"
+            );
+          }
+        }
+
+        // Phase A (slot 1): provider_account_binding
+        const binding = this.providerAccountBindings.get(`${providerName}:${providerAccountId}`);
+        if (
+          !binding ||
+          binding.tenant_id !== tenantId ||
+          binding.provider_name !== providerName ||
+          binding.provider_account_id !== providerAccountId
+        ) {
+          throw new PersistenceInvariantError("Provider account binding not found or tenant/provider mismatch");
+        }
+        if (!binding.active) {
+          throw new PersistenceInvariantError("Provider account binding is inactive");
+        }
+
+        // Phase A (slot 2): conversation
+        assertConversationForTenant(tenantId, conversationId);
+        const conv = this.conversations.get(conversationId)!;
+
+        // Phase A (slot 9 via serialized conversation lock): inbox uniqueness check
+        const dedupeKey = JSON.stringify([
+          tenantId,
+          providerName,
+          providerAccountId,
+          "customer_message",
+          canonicalEventId,
+        ]);
+        const existingInboxId = this.inboxV2Dedupe.get(dedupeKey);
+        if (existingInboxId) {
+          const existing = this.inbox.get(existingInboxId);
+          if (!existing) {
+            throw new PersistenceInvariantError("Inbox dedupe index points to missing record");
+          }
+          if (existing.conversation_id !== conversationId) {
+            throw new ConversationRoutingConflictError(
+              "Duplicate canonical event ID associated with a different conversation"
+            );
+          }
+          if (existing.payload_hash === payloadHash) {
+            const linkedMsgId = this.inboxEventToMessageId.get(existing.id);
+            const origMsg = linkedMsgId ? this.messages.get(linkedMsgId) : undefined;
+            if (!linkedMsgId || !origMsg) {
+              throw new PersistenceInvariantError(
+                "Missing inbox-to-message association for duplicate canonical event"
+              );
+            }
+            if (
+              origMsg.tenant_id !== tenantId ||
+              origMsg.conversation_id !== conversationId ||
+              origMsg.provider_name !== providerName ||
+              (origMsg.provider_account_id ?? null) !== providerAccountId ||
+              origMsg.provider_conversation_id !== providerConversationId ||
+              origMsg.provider_message_id !== providerMessageId
+            ) {
+              throw new ConversationRoutingConflictError(
+                "Duplicate canonical event ID with mismatched provider conversation or message identity"
+              );
+            }
+            return { outcome: "duplicate_idempotent" as const, inboxEvent: clone(existing) };
+          }
+          for (const c of this.messageIntegrityConflicts.values()) {
+            if (
+              c.tenant_id === tenantId &&
+              c.provider_name === providerName &&
+              c.provider_account_id === providerAccountId &&
+              c.event_type === "customer_message" &&
+              c.canonical_event_id === canonicalEventId &&
+              c.conflicting_fingerprint === payloadHash
+            ) {
+              return {
+                outcome: "integrity_conflict" as const,
+                original: clone(existing),
+                conflict: clone(c),
+              };
+            }
+          }
+          const conflict: MessageIntegrityConflictRecord = {
+            id: `mic:${inboxEventId}:${this.messageIntegrityConflicts.size + 1}`,
+            tenant_id: tenantId,
+            provider_name: providerName,
+            provider_account_id: providerAccountId,
+            event_type: "customer_message",
+            canonical_event_id: canonicalEventId,
+            original_inbox_event_id: existing.id,
+            conflicting_event_id: inboxEventId,
+            original_fingerprint: existing.payload_hash,
+            conflicting_fingerprint: payloadHash,
+            conflicting_payload_encrypted: eventPayloadEncrypted,
+            detected_at: nowIso(),
+            resolution_status: "unresolved",
+            resolved_by: null,
+            resolved_at: null,
+            resolution_note: null,
+          };
+          this.messageIntegrityConflicts.set(conflict.id, conflict);
+          return {
+            outcome: "integrity_conflict" as const,
+            original: clone(existing),
+            conflict: clone(conflict),
+          };
+        }
+
+        // Phase B (mutations only after uniqueness & binding checks pass)
+        assertUniqueId(this.inbox, inboxEventId, "inbox_event");
+        assertUniqueId(this.messages, messageId, "message");
+        for (const existingMsg of this.messages.values()) {
+          if (
+            existingMsg.tenant_id === tenantId &&
+            existingMsg.provider_name === providerName &&
+            (existingMsg.provider_account_id ?? null) === providerAccountId &&
+            existingMsg.provider_message_id === providerMessageId
+          ) {
+            throw new PersistenceInvariantError(
+              "Duplicate (tenant_id, provider_name, provider_account_id, provider_message_id)"
+            );
+          }
+        }
+        const ts = nowIso();
+
+        const inboxEvent: InboxEventRecord = {
+          id: inboxEventId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          source: "customer_channel",
+          event_type: "customer_message",
+          canonical_event_id: canonicalEventId,
+          payload_hash: payloadHash,
+          event_payload_encrypted: eventPayloadEncrypted,
+          received_at: ts,
+          processed_at: null,
+          provider_name: providerName,
+          provider_account_id: providerAccountId,
+          processing_status: "received",
+          processing_owner: null,
+          processing_token: 0,
+          processing_lease_expires_at: null,
+          processing_attempts: 0,
+          max_processing_attempts: 3,
+          last_error_code: null,
+          next_retry_at: null,
+        };
+        this.inbox.set(inboxEvent.id, inboxEvent);
+        this.inboxV2Dedupe.set(dedupeKey, inboxEvent.id);
+
+        const message: MessageRecord = {
+          id: messageId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          direction: "inbound",
+          provider_message_id: providerMessageId,
+          provider_name: providerName,
+          provider_account_id: providerAccountId,
+          provider_conversation_id: providerConversationId,
+          raw_text_encrypted: rawTextEncrypted,
+          created_at: ts,
+        };
+        this.messages.set(message.id, message);
+        this.inboxEventToMessageId.set(inboxEvent.id, message.id);
+
+        const cancelledOutboundMessageIds: string[] = [];
+        const suppressedInFlightMessageIds: string[] = [];
+        // Cancel eligible unsent reminders immediately on every inbound customer message
+        const cancelledReminderIds: string[] = [];
+        for (const rem of this.reminders.values()) {
+          if (rem.tenant_id !== tenantId || rem.conversation_id !== conversationId) continue;
+          if (rem.status === "cancelled" || rem.status === "sent") continue;
+          const ob = rem.outbox_event_id ? this.outbox.get(rem.outbox_event_id) : undefined;
+          const outMsg = ob?.message_id ? this.messages.get(ob.message_id) : undefined;
+          if (outMsg?.dispatch_authorized_at) {
+            outMsg.suppressed_by_control = true;
+            suppressedInFlightMessageIds.push(outMsg.id);
+            continue;
+          }
+          rem.status = "cancelled";
+          rem.lease_owner = null;
+          rem.lease_expires_at = null;
+          rem.updated_at = ts;
+          cancelledReminderIds.push(rem.id);
+          if (ob && ob.status !== "cancelled" && ob.status !== "sent") {
+            ob.status = "cancelled";
+            ob.lease_owner = null;
+            ob.lease_expires_at = null;
+            ob.updated_at = ts;
+          }
+          if (outMsg && !outMsg.dispatch_authorized_at) {
+            outMsg.delivery_status = "cancelled";
+            outMsg.suppressed_by_control = true;
+            outMsg.version = (outMsg.version ?? 1) + 1;
+            cancelledOutboundMessageIds.push(outMsg.id);
+          }
+        }
+
+        let invalidatedConfirmations = 0;
+        let invalidatedRefusalEvidence = 0;
+        let optOutOperationId: string | null = null;
+
+        if (stopClassification === "explicit_stop" || stopClassification === "ambiguous_stop") {
+          // Suppress/cancel outbound messages
+          for (const outMsg of this.messages.values()) {
+            if (
+              outMsg.tenant_id !== tenantId ||
+              outMsg.conversation_id !== conversationId ||
+              outMsg.direction !== "outbound"
+            ) {
+              continue;
+            }
+            if (
+              outMsg.delivery_status === "accepted" ||
+              outMsg.delivery_status === "delivered" ||
+              outMsg.delivery_status === "read" ||
+              outMsg.delivery_status === "cancelled" ||
+              outMsg.delivery_status === "failed"
+            ) {
+              continue;
+            }
+            outMsg.suppressed_by_control = true;
+            const ob = [...this.outbox.values()].find(
+              (e) =>
+                e.tenant_id === tenantId &&
+                e.kind === "outbound_message" &&
+                e.message_id === outMsg.id
+            );
+            if (!outMsg.dispatch_authorized_at) {
+              outMsg.delivery_status = "cancelled";
+              outMsg.version = (outMsg.version ?? 1) + 1;
+              cancelledOutboundMessageIds.push(outMsg.id);
+              if (ob && ob.status !== "cancelled") {
+                ob.status = "cancelled";
+                ob.lease_owner = null;
+                ob.lease_expires_at = null;
+                ob.updated_at = ts;
+              }
+            } else {
+              outMsg.version = (outMsg.version ?? 1) + 1;
+              suppressedInFlightMessageIds.push(outMsg.id);
+            }
+          }
+
+          // Invalidate active confirmations & refusal evidence
+          for (const conf of this.confirmations.values()) {
+            if (
+              conf.tenant_id === tenantId &&
+              conf.conversation_id === conversationId &&
+              conf.status === "active"
+            ) {
+              conf.status = "invalidated";
+              invalidatedConfirmations += 1;
+            }
+          }
+          for (const ev of this.refusalEvidence.values()) {
+            if (
+              ev.tenant_id === tenantId &&
+              ev.conversation_id === conversationId &&
+              ev.status === "valid"
+            ) {
+              ev.status = "invalidated";
+              invalidatedRefusalEvidence += 1;
+            }
+          }
+
+          // Reuse established Stage 3C applyWithdrawalToOperation() helper verbatim
+          for (const op of this.operations.values()) {
+            if (op.tenant_id !== tenantId || op.conversation_id !== conversationId) continue;
+            if (op.action === "opt_out") continue;
+            const ob = [...this.outbox.values()].find(
+              (e) =>
+                e.tenant_id === tenantId &&
+                e.kind === "tms_operation" &&
+                e.operation_id === op.id
+            );
+            applyWithdrawalToOperation(op, ob, ts);
+          }
+
+          if (stopClassification === "explicit_stop") {
+            conv.state = "OPTED_OUT";
+            conv.ai_paused = true;
+            conv.version += 1;
+            conv.updated_at = ts;
+            // Create or reuse single shipment-level opt_out operation using server-derived IDs
+            const existingOptOut = [...this.operations.values()].find(
+              (o) =>
+                o.tenant_id === tenantId &&
+                o.shipment_id === conv.awb &&
+                o.action === "opt_out"
+            );
+            if (existingOptOut) {
+              optOutOperationId = existingOptOut.id;
+            } else {
+              const authId = `auth:optout:${inboxEventId}`;
+              const opId = `op:optout:${inboxEventId}`;
+              const obId = `ob:optout:${inboxEventId}`;
+              const idemKey = `optout:${tenantId}:${conv.awb}`;
+              this.authorizations.set(authId, {
+                id: authId,
+                tenant_id: tenantId,
+                conversation_id: conversationId,
+                ndr_id: conv.ndr_id,
+                shipment_id: conv.awb,
+                action: "opt_out",
+                status: "consumed",
+                source_event_id: inboxEventId,
+                confirmation_id: null,
+                confirmation_generation: null,
+                refusal_evidence_id: null,
+                serviceability_check_id: null,
+                initiated_by: "customer",
+                canonical_schema_version: "tms-payload-v1",
+                normalized_payload_hash: optOutEmptyPayloadHash!,
+                conversation_version: conv.version,
+                expires_at: null,
+                created_at: ts,
+              });
+              this.operations.set(opId, {
+                id: opId,
+                tenant_id: tenantId,
+                conversation_id: conversationId,
+                shipment_id: conv.awb,
+                action: "opt_out",
+                authorization_id: authId,
+                idempotency_key: idemKey,
+                request_payload_encrypted: optOutEmptyPayloadEncrypted!,
+                request_payload_hash: optOutEmptyPayloadHash!,
+                status: "pending",
+                tms_verified: false,
+                attempts: 0,
+                last_error_code: null,
+                created_at: ts,
+                updated_at: ts,
+              });
+              this.outbox.set(obId, {
+                id: obId,
+                tenant_id: tenantId,
+                conversation_id: conversationId,
+                kind: "tms_operation",
+                operation_id: opId,
+                message_id: null,
+                provider_idempotent: true,
+                dispatch_metadata: {},
+                status: "pending",
+                attempts: 0,
+                max_attempts: 5,
+                lease_owner: null,
+                lease_token: 0,
+                lease_expires_at: null,
+                last_error_code: null,
+                next_run_at: ts,
+                created_at: ts,
+                updated_at: ts,
+              });
+              if (timelineEventId) {
+                this.timeline.push({
+                  id: timelineEventId,
+                  tenant_id: tenantId,
+                  conversation_id: conversationId,
+                  awb: conv.awb,
+                  event_type: "ACTION_PENDING",
+                  payload: {
+                    action: "opt_out",
+                    operation_id: opId,
+                    idempotency_key: idemKey,
+                  },
+                  created_at: ts,
+                });
+              }
+              optOutOperationId = opId;
+            }
+          } else {
+            // ambiguous_stop -> HUMAN_TAKEOVER (no opt_out operation created)
+            conv.state = "HUMAN_TAKEOVER";
+            conv.ai_paused = true;
+            conv.version += 1;
+            conv.updated_at = ts;
+          }
+        }
+
+        return {
+          outcome: "ingested" as const,
+          inboxEvent: clone(inboxEvent),
+          message: clone(message),
+          conversation: clone(conv),
+          cancelledReminderIds,
+          cancelledOutboundMessageIds,
+          suppressedInFlightMessageIds,
+          invalidatedConfirmations,
+          invalidatedRefusalEvidence,
+          optOutOperationId,
+        };
+      },
+
+      // ---------------------------------------------------------------------
+      // Stage 3D-4A-1: Provider-account binding operations (no secrets leaked)
+      // ---------------------------------------------------------------------
+      createProviderAccountBinding: async ({
+        id,
+        tenantId,
+        providerName,
+        providerAccountId,
+        webhookSecretsEncrypted,
+      }) => {
+        if (!tenantId.trim()) {
+          throw new PersistenceInvariantError("tenantId is required for provider account binding");
+        }
+        if (!PROVIDER_NAME_RE.test(providerName)) {
+          throw new PersistenceInvariantError(
+            "providerName must match /^[a-z0-9][a-z0-9_-]{0,63}$/"
+          );
+        }
+        if (!PROVIDER_ACCOUNT_ID_RE.test(providerAccountId)) {
+          throw new PersistenceInvariantError(
+            "providerAccountId must match /^[a-z0-9][a-z0-9_-]{0,63}$/"
+          );
+        }
+        for (const existing of this.providerAccountBindings.values()) {
+          if (existing.id === id) {
+            throw new PersistenceInvariantError(`Duplicate provider_account_binding id: ${id}`);
+          }
+        }
+        const key = `${providerName}:${providerAccountId}`;
+        if (this.providerAccountBindings.has(key)) {
+          throw new PersistenceInvariantError(
+            "Provider account binding already exists and is immutable"
+          );
+        }
+        const ts = nowIso();
+        const rec: ProviderAccountBindingRecord = {
+          id,
+          tenant_id: tenantId,
+          provider_name: providerName,
+          provider_account_id: providerAccountId,
+          active: true,
+          webhook_secrets_encrypted: [...webhookSecretsEncrypted],
+          created_at: ts,
+          updated_at: ts,
+          disabled_by: null,
+          disabled_at: null,
+          last_rotated_by: null,
+          last_rotated_at: null,
+        };
+        this.providerAccountBindings.set(key, rec);
+        const { webhook_secrets_encrypted: _hidden, ...meta } = rec;
+        void _hidden;
+        return clone(meta);
+      },
+
+      disableProviderAccountBinding: async ({
+        tenantId,
+        providerName,
+        providerAccountId,
+        disabledBy,
+      }) => {
+        if (!disabledBy.trim()) {
+          throw new PersistenceInvariantError("disabledBy is required to disable a provider account");
+        }
+        const key = `${providerName}:${providerAccountId}`;
+        const rec = this.providerAccountBindings.get(key);
+        if (!rec || rec.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Provider account binding not found for tenant");
+        }
+        const ts = nowIso();
+        rec.active = false;
+        rec.disabled_by = disabledBy;
+        rec.disabled_at = ts;
+        rec.updated_at = ts;
+        const { webhook_secrets_encrypted: _hidden, ...meta } = rec;
+        void _hidden;
+        return clone(meta);
+      },
+
+      rotateProviderAccountWebhookSecrets: async ({
+        tenantId,
+        providerName,
+        providerAccountId,
+        newSecretsEncrypted,
+        rotatedBy,
+      }) => {
+        if (!rotatedBy.trim()) {
+          throw new PersistenceInvariantError("rotatedBy is required to rotate webhook secrets");
+        }
+        if (newSecretsEncrypted.length === 0 || newSecretsEncrypted.some((s) => !s.trim())) {
+          throw new PersistenceInvariantError("newSecretsEncrypted must contain non-empty secrets");
+        }
+        const key = `${providerName}:${providerAccountId}`;
+        const rec = this.providerAccountBindings.get(key);
+        if (!rec || rec.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Provider account binding not found for tenant");
+        }
+        const ts = nowIso();
+        rec.webhook_secrets_encrypted = [...newSecretsEncrypted];
+        rec.last_rotated_by = rotatedBy;
+        rec.last_rotated_at = ts;
+        rec.updated_at = ts;
+        const { webhook_secrets_encrypted: _hidden, ...meta } = rec;
+        void _hidden;
+        return clone(meta);
+      },
+
+      getProviderAccountBinding: async ({ providerName, providerAccountId }) => {
+        const rec = this.providerAccountBindings.get(`${providerName}:${providerAccountId}`);
+        if (!rec) return null;
+        const { webhook_secrets_encrypted: _hidden, ...meta } = rec;
+        void _hidden;
+        return clone(meta);
+      },
+
+      getProviderAccountVerificationSecrets: async ({ providerName, providerAccountId }) => {
+        const rec = this.providerAccountBindings.get(`${providerName}:${providerAccountId}`);
+        if (!rec) return { status: "not_found" as const };
+        if (!rec.active) return { status: "inactive" as const };
+        const usable = rec.webhook_secrets_encrypted.filter((s) => s.trim().length > 0);
+        if (usable.length === 0) return { status: "missing_secrets" as const };
+        return {
+          status: "active" as const,
+          tenantId: rec.tenant_id,
+          secretsEncrypted: [...usable],
         };
       },
     };

@@ -263,6 +263,9 @@ export interface InboxEventRecord {
   /** Optional provider ordering metadata for out-of-order detection. */
   provider_timestamp?: string | null;
   provider_sequence?: number | null;
+  /** Optional for legacy records (null); explicitly set by insertInboxEventV2(). */
+  provider_name?: string | null;
+  provider_account_id?: string | null;
   /** Durable inbox-processing lifecycle fields. */
   processing_status: InboxProcessingStatus;
   processing_owner: string | null;
@@ -319,6 +322,56 @@ export type DeliveryReceiptStatus =
   | "read"
   | "failed";
 
+/** Allowed charset for canonical provider_name (excludes ':', '.', whitespace, uppercase). */
+export const PROVIDER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** Allowed charset for canonical provider_account_id (excludes '.', whitespace, uppercase). */
+export const PROVIDER_ACCOUNT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export interface MessageIntegrityConflictRecord {
+  id: string;
+  tenant_id: string;
+  provider_name: string;
+  provider_account_id: string;
+  event_type: string;
+  canonical_event_id: string;
+  original_inbox_event_id: string;
+  conflicting_event_id: string;
+  original_fingerprint: string;
+  conflicting_fingerprint: string;
+  conflicting_payload_encrypted: string | null;
+  detected_at: string;
+  resolution_status: "unresolved" | "resolved_keep_original" | "resolved_escalated";
+  resolved_by: string | null;
+  resolved_at: string | null;
+  resolution_note: string | null;
+}
+
+export interface MessageIntegrityConflictAuditEvent {
+  id: string;
+  conflict_id: string;
+  tenant_id: string;
+  operator_id: string;
+  resolution_status: "resolved_keep_original" | "resolved_escalated";
+  resolved_at: string;
+  resolution_note: string;
+}
+
+export interface ProviderAccountBindingRecord {
+  id: string;
+  tenant_id: string;
+  provider_name: string;
+  provider_account_id: string;
+  active: boolean;
+  webhook_secrets_encrypted: string[];
+  created_at: string;
+  updated_at: string;
+  disabled_by?: string | null;
+  disabled_at?: string | null;
+  last_rotated_by?: string | null;
+  last_rotated_at?: string | null;
+}
+
 export interface OutboundProviderAttemptRecord {
   attempt_id: string;
   tenant_id: string;
@@ -336,6 +389,8 @@ export interface OutboundProviderAttemptRecord {
   response_received_at: string | null;
   reconciled_at?: string | null;
   provider_name: string;
+  /** Null for legacy records; required non-empty for Stage 3D-4+ account-aware outbound attempts. */
+  provider_account_id?: string | null;
   provider_supports_idempotency?: boolean;
   idempotency_key?: string | null;
   idempotency_retention_expires_at?: string | null;
@@ -346,10 +401,13 @@ export interface ProviderDeliveryReceiptRecord {
   id: string;
   tenant_id: string;
   provider_name: string;
+  provider_account_id?: string | null;
   provider_receipt_id: string;
   provider_message_id: string;
   message_id: string | null;
   status: DeliveryReceiptStatus;
+  /** Persisted so an unmatched early `failed` receipt keeps its semantics during late correlation. */
+  failed_semantics?: "definitive_delivery_failure" | "contradictory_or_ambiguous";
   payload_fingerprint: string;
   correlation_state: "matched" | "unmatched" | "conflict";
   occurred_at: string | null;
@@ -361,6 +419,7 @@ export interface DeliveryReceiptConflictRecord {
   id: string;
   tenant_id: string;
   provider_name: string;
+  provider_account_id?: string | null;
   provider_receipt_id: string;
   original_fingerprint: string;
   conflicting_fingerprint: string;
@@ -387,6 +446,8 @@ export interface MessageRecord {
   raw_text_encrypted: string;
   language?: SupportedLanguage;
   provider_name?: string;
+  /** Null/omitted for legacy records; non-empty immutable identity for Stage 3D-4+ records. */
+  provider_account_id?: string | null;
   provider_conversation_id?: string | null;
   delivery_status?: OutboundDeliveryStatus;
   dispatch_authorized_at?: string | null;
@@ -816,6 +877,86 @@ export interface StoreTx {
   insertInboxEvent(
     event: InsertInboxEventInput
   ): Promise<{ inserted: boolean; record: InboxEventRecord }>;
+  /**
+   * Stage 3D-4A-2 account-aware inbox insertion with 3 explicit outcomes:
+   * - `inserted`: new canonical event persisted
+   * - `duplicate_idempotent`: same key & payload_hash (no-op)
+   * - `integrity_conflict`: same key & different payload_hash (original preserved + durable conflict)
+   */
+  insertInboxEventV2(
+    event: InsertInboxEventInput & {
+      provider_name: string;
+      provider_account_id: string;
+    }
+  ): Promise<
+    | { outcome: "inserted"; record: InboxEventRecord }
+    | { outcome: "duplicate_idempotent"; record: InboxEventRecord }
+    | {
+        outcome: "integrity_conflict";
+        original: InboxEventRecord;
+        conflict: MessageIntegrityConflictRecord;
+      }
+  >;
+  listMessageIntegrityConflicts(
+    tenantId: string,
+    providerName?: string,
+    providerAccountId?: string
+  ): Promise<MessageIntegrityConflictRecord[]>;
+  resolveMessageIntegrityConflict(params: {
+    tenantId: string;
+    conflictId: string;
+    resolutionStatus: "resolved_keep_original" | "resolved_escalated";
+    resolvedBy: string;
+    resolutionNote: string;
+  }): Promise<MessageIntegrityConflictRecord>;
+  listMessageIntegrityConflictAuditEvents(
+    tenantId: string,
+    conflictId?: string
+  ): Promise<MessageIntegrityConflictAuditEvent[]>;
+  /**
+   * Stage 3D-4A-3 atomic synchronous inbound ingestion + control withdrawal.
+   * Global lock order (Rev 4):
+   *   provider_account_binding (1) -> conversation (2) -> operation (3) -> authorization (4)
+   *   -> outbox (5) -> message (6) -> reminder (7) -> confirmation (8) -> inbox (9)
+   * Zero LLM calls. Any throw rolls back all mutations atomically.
+   */
+  ingestInboundMessageWithControlAtomic(params: {
+    tenantId: string;
+    conversationId: string;
+    providerName: string;
+    providerAccountId: string;
+    providerConversationId: string;
+    inboxEventId: string;
+    canonicalEventId: string;
+    payloadHash: string;
+    eventPayloadEncrypted: string;
+    messageId: string;
+    providerMessageId: string;
+    rawTextEncrypted: string;
+    stopClassification: "none" | "explicit_stop" | "ambiguous_stop";
+    optOutEmptyPayloadEncrypted?: string;
+    optOutEmptyPayloadHash?: string;
+    timelineEventId?: string;
+  }): Promise<
+    | { outcome: "duplicate_idempotent"; inboxEvent: InboxEventRecord }
+    | {
+        outcome: "integrity_conflict";
+        original: InboxEventRecord;
+        conflict: MessageIntegrityConflictRecord;
+      }
+    | {
+        outcome: "ingested";
+        inboxEvent: InboxEventRecord;
+        message: MessageRecord;
+        conversation: PersistedConversation;
+        cancelledReminderIds: string[];
+        cancelledOutboundMessageIds: string[];
+        suppressedInFlightMessageIds: string[];
+        invalidatedConfirmations: number;
+        invalidatedRefusalEvidence: number;
+        optOutOperationId: string | null;
+      }
+  >;
   claimInboxEvent(params: {
     tenantId: string;
     inboxEventId: string;
@@ -1259,6 +1400,9 @@ export interface StoreTx {
     payloadHash: string;
     expectedMessageVersion?: number;
     providerName?: string;
+    providerAccountId?: string | null;
+    /** When true, enforces Stage 3D-4+ account-aware authorization (rejects null/unbound messages). */
+    requireAccountBinding?: boolean;
     providerSupportsIdempotency?: boolean;
     idempotencyKey?: string | null;
     idempotencyRetentionExpiresAt?: string | null;
@@ -1308,9 +1452,11 @@ export interface StoreTx {
     id: string;
     tenantId: string;
     providerName: string;
+    providerAccountId?: string | null;
     providerReceiptId: string;
     providerMessageId: string;
     status: DeliveryReceiptStatus;
+    failedSemantics?: "definitive_delivery_failure" | "contradictory_or_ambiguous";
     payloadFingerprint: string;
     occurredAt?: string | null;
     errorCode?: string | null;
@@ -1332,6 +1478,7 @@ export interface StoreTx {
     messageId: string;
     outboxId: string;
     providerName?: string;
+    providerAccountId?: string | null;
   }): Promise<{
     correlated: boolean;
     correlatedReceiptIds: string[];
@@ -1355,6 +1502,42 @@ export interface StoreTx {
     cancelledReminderIds: string[];
     suppressedInFlightMessageIds: string[];
   }>;
+  // -------------------------------------------------------------------------
+  // Stage 3D-4A-1: Provider-account binding contracts (additive only)
+  // -------------------------------------------------------------------------
+  createProviderAccountBinding(params: {
+    id: string;
+    tenantId: string;
+    providerName: string;
+    providerAccountId: string;
+    webhookSecretsEncrypted: string[];
+  }): Promise<Omit<ProviderAccountBindingRecord, "webhook_secrets_encrypted">>;
+  disableProviderAccountBinding(params: {
+    tenantId: string;
+    providerName: string;
+    providerAccountId: string;
+    disabledBy: string;
+  }): Promise<Omit<ProviderAccountBindingRecord, "webhook_secrets_encrypted">>;
+  rotateProviderAccountWebhookSecrets(params: {
+    tenantId: string;
+    providerName: string;
+    providerAccountId: string;
+    newSecretsEncrypted: string[];
+    rotatedBy: string;
+  }): Promise<Omit<ProviderAccountBindingRecord, "webhook_secrets_encrypted">>;
+  getProviderAccountBinding(params: {
+    providerName: string;
+    providerAccountId: string;
+  }): Promise<Omit<ProviderAccountBindingRecord, "webhook_secrets_encrypted"> | null>;
+  getProviderAccountVerificationSecrets(params: {
+    providerName: string;
+    providerAccountId: string;
+  }): Promise<
+    | { status: "active"; tenantId: string; secretsEncrypted: string[] }
+    | { status: "not_found" }
+    | { status: "inactive" }
+    | { status: "missing_secrets" }
+  >;
 }
 
 export interface ConversationStore {
