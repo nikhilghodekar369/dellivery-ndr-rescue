@@ -1353,4 +1353,57 @@ describe("Stage 3D-4B-4 end-to-end inbound web-chat webhook handler", () => {
     assert.equal(resValid.body.outcome, "ingested");
     assert.equal(resolverCalls, 1);
   });
+
+  it("passes exact mandatory EncryptPayloadContext for both message and inbox_event records", async () => {
+    const store = await seedStore();
+    const captured: Array<{
+      plaintext: string;
+      context: { tenantId: string; table: string; column: string; recordId: string };
+    }> = [];
+    const baseDeps = makeDeps(store, async () => "conv-4b4-1");
+    const deps = {
+      ...baseDeps,
+      encryptPayload: (
+        plaintext: string,
+        context: { tenantId: string; table: "inbox_events" | "messages"; column: "event_payload_encrypted" | "raw_text_encrypted"; recordId: string }
+      ) => {
+        captured.push({ plaintext, context });
+        return `enc:${context.table}:${context.column}:${context.recordId}`;
+      },
+    };
+
+    const raw = JSON.stringify({
+      providerConversationId: "pconv-4b4-1",
+      inboxEventId: "ib-unique-ctx-42",
+      canonicalEventId: "ce-unique-ctx-42",
+      messageId: "msg-unique-ctx-77",
+      providerMessageId: "pm-unique-ctx-77",
+      text: "Deliver tomorrow please",
+    });
+    const res = await handleInboundWebChatWebhook(
+      makeSignedRequest(new TextEncoder().encode(raw)),
+      deps
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body.outcome, "ingested");
+    assert.equal(captured.length, 2);
+
+    const msgCall = captured.find((c) => c.context.table === "messages");
+    const inboxCall = captured.find((c) => c.context.table === "inbox_events");
+    assert.ok(msgCall, "expected encryptPayload call for messages");
+    assert.ok(inboxCall, "expected encryptPayload call for inbox_events");
+
+    assert.deepEqual(msgCall.context, {
+      tenantId: TENANT_ID,
+      table: "messages",
+      column: "raw_text_encrypted",
+      recordId: "msg-unique-ctx-77",
+    });
+    assert.deepEqual(inboxCall.context, {
+      tenantId: TENANT_ID,
+      table: "inbox_events",
+      column: "event_payload_encrypted",
+      recordId: "ib-unique-ctx-42",
+    });
+  });
 });
