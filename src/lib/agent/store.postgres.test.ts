@@ -849,6 +849,7 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       "operations",
       "action_authorizations",
       "outbox_events",
+      "operation_attempts",
       "messages",
       "reminder_jobs",
       "pending_confirmations",

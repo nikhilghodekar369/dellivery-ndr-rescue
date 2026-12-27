@@ -10,9 +10,10 @@
  *   - Global lock order (Rev 4): slot 1 (`provider_account_bindings`) acquired
  *     with `FOR UPDATE` on mutations.
  *
- * Stage 4B-B1 implements ONLY `getTrustedNow()` and the 5 provider-account
- * binding methods. Remaining `StoreTx` methods throw `NotImplementedError`
- * until Stages 4B-B2 through 4B-C.
+ * Stage 4B-C2/C3 implements the PostgreSQL persistence contract for operation
+ * attempts, TMS reconciliation, reminders, timeline events, and outbound delivery.
+ * SQL mutations remain transaction-scoped; external network/LLM I/O is performed
+ * by workers outside this adapter.
  */
 
 import type { Pool, PoolClient, QueryResultRow } from "pg";
@@ -24,15 +25,23 @@ import {
   PersistenceInvariantError,
   PROVIDER_ACCOUNT_ID_RE,
   PROVIDER_NAME_RE,
+  TimelinePayloadSchemas,
   evaluateExplicitRefusal,
   type ConfirmationStatus,
   type ConversationStore,
+  type ClaimReconciliationLeaseResult,
   type DeliveryReceiptConflictRecord,
   type DeliveryReceiptStatus,
+  type ExternalResultCategory,
   type InboxEventRecord,
   type MessageIntegrityConflictAuditEvent,
   type MessageIntegrityConflictRecord,
   type MessageRecord,
+  type OutboundProviderAttemptRecord,
+  type OperationRecord,
+  type OperationStatus,
+  type ReadBackObservationRecord,
+  type ReconciliationJobRecord,
   type PendingConfirmationRecord,
   type PersistedConversation,
   type ProviderAccountBindingRecord,
@@ -81,8 +90,8 @@ function toIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
 
-function toIsoOrNull(value: Date | string | null): string | null {
-  return value === null ? null : toIso(value);
+function toIsoOrNull(value: Date | string | null | undefined): string | null {
+  return value == null ? null : toIso(value);
 }
 
 interface ConversationRow extends QueryResultRow {
@@ -452,11 +461,62 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function notImplemented(method: string): () => Promise<never> {
-  return async () => {
-    throw new Error(`StoreTx.${method} is not yet implemented in Stage 4B-B1`);
-  };
+function mapReconciliationJob(row: Record<string, unknown>): ReconciliationJobRecord {
+  return {
+    ...row,
+    generation: Number(row.generation),
+    attempts: Number(row.attempts),
+    read_attempts_started: Number(row.read_attempts_started ?? 0),
+    max_attempts: Number(row.max_attempts),
+    lease_token: Number(row.lease_token),
+    next_run_at: toIso(row.next_run_at as Date | string),
+    deadline_at: toIso(row.deadline_at as Date | string),
+    lease_expires_at: toIsoOrNull(row.lease_expires_at as Date | string | null),
+    created_at: toIso(row.created_at as Date | string),
+    updated_at: toIso(row.updated_at as Date | string),
+    completed_at: toIsoOrNull(row.completed_at as Date | string | null),
+  } as unknown as ReconciliationJobRecord;
 }
+
+function mapOperationRecord(row: Record<string, unknown>): OperationRecord {
+  return {
+    ...row,
+    created_at: toIso(row.created_at as Date | string),
+    updated_at: toIso(row.updated_at as Date | string),
+    first_dispatch_intent_at: toIsoOrNull(row.first_dispatch_intent_at as Date | string | null),
+    verified_at: toIsoOrNull(row.verified_at as Date | string | null),
+    next_action_at: toIsoOrNull(row.next_action_at as Date | string | null),
+    attempts: Number(row.attempts),
+    tms_verified: Boolean(row.tms_verified),
+  } as unknown as OperationRecord;
+}
+
+function mapOutboundAttempt(row: Record<string, unknown>): OutboundProviderAttemptRecord {
+  return {
+    ...row,
+    attempt_number: Number(row.attempt_number),
+    lease_token: Number(row.lease_token),
+    dispatch_authorized_at: toIso(row.dispatch_authorized_at as Date | string),
+    response_received_at: toIsoOrNull(row.response_received_at as Date | string | null),
+    reconciled_at: toIsoOrNull(row.reconciled_at as Date | string | null),
+    idempotency_retention_expires_at: toIsoOrNull(row.idempotency_retention_expires_at as Date | string | null),
+    created_at: toIso(row.created_at as Date | string),
+  } as unknown as OutboundProviderAttemptRecord;
+}
+
+function mapReadBackObservation(row: Record<string, unknown>): ReadBackObservationRecord {
+  return {
+    ...row,
+    job_generation: Number(row.job_generation),
+    http_status: row.http_status === null ? null : Number(row.http_status),
+    evidence_codes: Array.isArray(row.evidence_codes) ? row.evidence_codes : [],
+    requested_at: toIso(row.requested_at as Date | string),
+    response_received_at: toIso(row.response_received_at as Date | string),
+    source_updated_at: toIsoOrNull(row.source_updated_at as Date | string | null),
+    created_at: toIso(row.created_at as Date | string),
+  } as unknown as ReadBackObservationRecord;
+}
+
 
 export class PostgresConversationStore implements ConversationStore {
   private readonly pool: Pool;
@@ -503,6 +563,56 @@ export class PostgresConversationStore implements ConversationStore {
   }
 
   private createTx(client: PoolClient): StoreTx {
+    const withdrawExistingOperations = async (tenantId: string, conversationId: string, includeShipmentOptOut = false) => {
+      const convRes = await client.query<ConversationRow>(`SELECT * FROM conversations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, conversationId]);
+      const conv = convRes.rows[0];
+      if (!conv) throw new PersistenceInvariantError("Referenced conversation does not exist for tenant");
+      const opsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM operations WHERE tenant_id = $1
+         AND (conversation_id = $2 OR ($3::boolean AND action = 'opt_out' AND shipment_id = $4))
+         ORDER BY id FOR UPDATE`, [tenantId, conversationId, includeShipmentOptOut, conv.awb]
+      );
+      const ops: Record<string, unknown>[] = opsRes.rows;
+      const opIds = ops.map((op: Record<string, unknown>) => String(op.id));
+      if (opIds.length) {
+        const authIds = ops.map((op) => op.authorization_id).filter((id): id is string => typeof id === "string");
+        if (authIds.length) await client.query(`SELECT id FROM action_authorizations WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR UPDATE`, [tenantId, authIds]);
+        await client.query(`SELECT id FROM outbox_events WHERE tenant_id = $1 AND operation_id = ANY($2::text[]) ORDER BY id FOR UPDATE`, [tenantId, opIds]);
+      }
+      const attemptsRes = opIds.length ? await client.query<Record<string, unknown>>(
+        `SELECT * FROM operation_attempts WHERE tenant_id = $1 AND operation_id = ANY($2::text[]) AND outcome = 'started' AND completed_at IS NULL ORDER BY operation_id ASC, attempt_number DESC FOR UPDATE`, [tenantId, opIds]
+      ) : { rows: [] as Record<string, unknown>[] };
+      const outboxRes = opIds.length ? await client.query<Record<string, unknown>>(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND operation_id = ANY($2::text[]) ORDER BY id`, [tenantId, opIds]) : { rows: [] as Record<string, unknown>[] };
+      const cancelledOperationIds: string[] = [];
+      const suppressedOperationIds: string[] = [];
+      const terminal = new Set(["succeeded", "failed", "skipped", "cancelled"]);
+      for (const op of ops) {
+        if (op.conversation_id !== conversationId || op.action === "opt_out" || terminal.has(String(op.status))) continue;
+        const outbox = (outboxRes.rows as Record<string, unknown>[]).find((row: Record<string, unknown>) => row.operation_id === op.id);
+        const attempt = (attemptsRes.rows as Record<string, unknown>[]).find((row: Record<string, unknown>) => row.operation_id === op.id);
+        if (!op.first_dispatch_intent_at) {
+          if (attempt && attempt.dispatch_intent_at === null) {
+            const eventId = `withdrawal:${op.id}:${attempt.attempt_id}:ATTEMPT_CANCELLED_BEFORE_DISPATCH`;
+            await client.query(`UPDATE operation_attempts SET outcome = 'cancelled_before_dispatch', completed_at = clock_timestamp(), error_code = 'WITHDRAWN_BEFORE_DISPATCH' WHERE tenant_id = $1 AND attempt_id = $2`, [tenantId, attempt.attempt_id]);
+            await client.query(`INSERT INTO operation_attempt_events (id, tenant_id, operation_id, attempt_id, event_type, error_code, payload) VALUES ($1,$2,$3,$4,'ATTEMPT_CANCELLED_BEFORE_DISPATCH','WITHDRAWN_BEFORE_DISPATCH','{}'::jsonb) ON CONFLICT (id) DO NOTHING`, [eventId, tenantId, op.id, attempt.attempt_id]);
+          }
+          await client.query(`UPDATE operations SET status = 'cancelled', updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, op.id]);
+          if (op.authorization_id) await client.query(`UPDATE action_authorizations SET status = 'invalidated_before_dispatch' WHERE tenant_id = $1 AND id = $2`, [tenantId, op.authorization_id]);
+          if (outbox && outbox.status !== "cancelled") await client.query(`UPDATE outbox_events SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, outbox.id]);
+          cancelledOperationIds.push(String(op.id));
+        } else {
+          if (attempt && attempt.dispatch_intent_at === null) {
+            const eventId = `withdrawal:${op.id}:${attempt.attempt_id}:ATTEMPT_SUPPRESSED_BEFORE_DISPATCH`;
+            await client.query(`UPDATE operation_attempts SET outcome = 'suppressed_before_dispatch', completed_at = clock_timestamp(), error_code = 'SUPPRESSED_BY_WITHDRAWAL' WHERE tenant_id = $1 AND attempt_id = $2`, [tenantId, attempt.attempt_id]);
+            await client.query(`INSERT INTO operation_attempt_events (id, tenant_id, operation_id, attempt_id, event_type, error_code, payload) VALUES ($1,$2,$3,$4,'ATTEMPT_SUPPRESSED_BEFORE_DISPATCH','SUPPRESSED_BY_WITHDRAWAL','{}'::jsonb) ON CONFLICT (id) DO NOTHING`, [eventId, tenantId, op.id, attempt.attempt_id]);
+          }
+          await client.query(`UPDATE operations SET suppressed_by_withdrawal = TRUE, disposition = 'needs_review', status = CASE WHEN status IN ('pending','in_flight','blocked') THEN 'unknown' ELSE status END, next_action_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, op.id]);
+          if (outbox && ['pending','in_flight','dead_letter'].includes(String(outbox.status))) await client.query(`UPDATE outbox_events SET status = 'unknown', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, outbox.id]);
+          suppressedOperationIds.push(String(op.id));
+        }
+      }
+      return { conv, operations: ops, cancelledOperationIds, suppressedOperationIds };
+    };
     return {
       getTrustedNow: async () => {
         const res = await client.query<{ now: Date | string }>(
@@ -1566,23 +1676,27 @@ export class PostgresConversationStore implements ConversationStore {
              FOR UPDATE`,
             [tenantId, conversationId]
           );
-          // Rev 4 lock slot 5: outbox
+          // Operation-attempt rows are locked after their operation/auth/outbox parents.
+        }
+        // Rev 4 lock slot 5: outbox (all inbound replies can withdraw an unsent reminder).
+        await client.query(
+          `SELECT id FROM outbox_events WHERE tenant_id = $1 AND conversation_id = $2 ORDER BY id FOR UPDATE`,
+          [tenantId, conversationId]
+        );
+        if (isStop) {
           await client.query(
-            `SELECT id FROM outbox_events
-             WHERE tenant_id = $1 AND conversation_id = $2
-             ORDER BY id
-             FOR UPDATE`,
-            [tenantId, conversationId]
-          );
-          // Rev 4 lock slot 6: message (existing outbound rows subject to cancellation/suppression)
-          await client.query(
-            `SELECT id FROM messages
-             WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'outbound'
-             ORDER BY id
-             FOR UPDATE`,
+            `SELECT a.attempt_id FROM operation_attempts a
+             JOIN operations o ON o.tenant_id = a.tenant_id AND o.id = a.operation_id
+             WHERE a.tenant_id = $1 AND o.conversation_id = $2
+             ORDER BY a.operation_id, a.attempt_number DESC FOR UPDATE OF a`,
             [tenantId, conversationId]
           );
         }
+        // Rev 4 lock slot 6: outbound messages.
+        await client.query(
+          `SELECT id FROM messages WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'outbound' ORDER BY id FOR UPDATE`,
+          [tenantId, conversationId]
+        );
         // Rev 4 lock slot 7: reminder (eligible unsent reminders cancelled on every inbound reply)
         await client.query(
           `SELECT id FROM reminder_jobs
@@ -1739,19 +1853,33 @@ export class PostgresConversationStore implements ConversationStore {
           [inboxEventId, tenantId, messageId]
         );
 
-        // Cancel eligible unsent reminders
-        const remRes = await client.query<{ id: string }>(
-          `UPDATE reminder_jobs
-           SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
-           WHERE tenant_id = $1 AND conversation_id = $2
-             AND status NOT IN ('cancelled', 'sent')
-           RETURNING id`,
-          [tenantId, conversationId]
+        // Cancel eligible reminders only when their linked outbound message has not
+        // crossed dispatch authorization. Keep already-authorized reminders intact,
+        // but suppress their in-flight messages.
+        const reminderCandidates = await client.query<Record<string, unknown>>(
+          `SELECT r.id AS reminder_id, o.id AS outbox_id, o.status AS outbox_status,
+                  m.id AS message_id, m.dispatch_authorized_at
+           FROM reminder_jobs r
+           LEFT JOIN outbox_events o ON o.tenant_id = r.tenant_id AND o.id = r.outbox_event_id
+           LEFT JOIN messages m ON m.tenant_id = o.tenant_id AND m.id = o.message_id
+           WHERE r.tenant_id = $1 AND r.conversation_id = $2 AND r.status NOT IN ('cancelled','sent')
+           ORDER BY r.id`, [tenantId, conversationId]
         );
-        const cancelledReminderIds = remRes.rows.map((r) => r.id);
-
-        const cancelledOutboundMessageIds: string[] = [];
-        const suppressedInFlightMessageIds: string[] = [];
+        const cancelledReminderIds: string[] = []; const cancelledOutboundMessageIds: string[] = []; const suppressedInFlightMessageIds: string[] = [];
+        const cancelReminderOutboxIds: string[] = []; const cancelReminderMessageIds: string[] = []; const suppressReminderMessageIds: string[] = [];
+        for (const candidate of reminderCandidates.rows) {
+          if (candidate.dispatch_authorized_at) {
+            if (candidate.message_id) { suppressReminderMessageIds.push(String(candidate.message_id)); suppressedInFlightMessageIds.push(String(candidate.message_id)); }
+            continue;
+          }
+          cancelledReminderIds.push(String(candidate.reminder_id));
+          if (candidate.outbox_id && !["cancelled", "sent"].includes(String(candidate.outbox_status))) cancelReminderOutboxIds.push(String(candidate.outbox_id));
+          if (candidate.message_id) { cancelReminderMessageIds.push(String(candidate.message_id)); cancelledOutboundMessageIds.push(String(candidate.message_id)); }
+        }
+        if (cancelReminderOutboxIds.length) await client.query(`UPDATE outbox_events SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = ANY($2::text[])`, [tenantId, cancelReminderOutboxIds]);
+        const suppressIds = [...new Set([...cancelReminderMessageIds, ...suppressReminderMessageIds])];
+        if (suppressIds.length) await client.query(`UPDATE messages SET suppressed_by_control = TRUE, delivery_status = CASE WHEN id = ANY($3::text[]) THEN 'cancelled' ELSE delivery_status END, version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = ANY($2::text[])`, [tenantId, suppressIds, cancelReminderMessageIds]);
+        if (cancelledReminderIds.length) await client.query(`UPDATE reminder_jobs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = ANY($2::text[])`, [tenantId, cancelledReminderIds]);
         let invalidatedConfirmations = 0;
         let invalidatedRefusalEvidence = 0;
         let optOutOperationId: string | null = null;
@@ -1798,25 +1926,54 @@ export class PostgresConversationStore implements ConversationStore {
           );
           invalidatedRefusalEvidence = invEvRes.rows.length;
 
-          // Withdraw undispatched TMS operations & suppress dispatched ones
+          // Withdraw operations using the same durable attempt semantics as the memory store.
+          const incompleteAttempts = await client.query<Record<string, unknown>>(
+            `SELECT a.*, o.first_dispatch_intent_at
+             FROM operation_attempts a JOIN operations o ON o.tenant_id = a.tenant_id AND o.id = a.operation_id
+             WHERE a.tenant_id = $1 AND o.conversation_id = $2 AND o.status NOT IN ('succeeded','failed','skipped','cancelled') AND a.outcome = 'started' AND a.completed_at IS NULL
+             ORDER BY a.operation_id ASC, a.attempt_number DESC`, [tenantId, conversationId]
+          );
+          const handledAttemptOperations = new Set<string>();
+          for (const attempt of incompleteAttempts.rows) {
+            const opId = String(attempt.operation_id);
+            if (handledAttemptOperations.has(opId)) continue;
+            handledAttemptOperations.add(opId);
+            if (attempt.dispatch_intent_at !== null) continue;
+            const wasDispatched = attempt.first_dispatch_intent_at !== null;
+            const outcome = wasDispatched ? 'suppressed_before_dispatch' : 'cancelled_before_dispatch';
+            const eventType = wasDispatched ? 'ATTEMPT_SUPPRESSED_BEFORE_DISPATCH' : 'ATTEMPT_CANCELLED_BEFORE_DISPATCH';
+            const error = wasDispatched ? 'SUPPRESSED_BY_WITHDRAWAL' : 'WITHDRAWN_BEFORE_DISPATCH';
+            await client.query(`UPDATE operation_attempts SET outcome = $3, completed_at = clock_timestamp(), error_code = $4 WHERE tenant_id = $1 AND attempt_id = $2`, [tenantId, attempt.attempt_id, outcome, error]);
+            await client.query(`INSERT INTO operation_attempt_events (id, tenant_id, operation_id, attempt_id, event_type, error_code, payload) VALUES ($1,$2,$3,$4,$5,$6,'{}'::jsonb) ON CONFLICT (id) DO NOTHING`, [`withdrawal:${opId}:${attempt.attempt_id}:${eventType}`, tenantId, opId, attempt.attempt_id, eventType, error]);
+          }
           await client.query(
-            `UPDATE operations
-             SET status = 'cancelled', updated_at = clock_timestamp()
-             WHERE tenant_id = $1 AND conversation_id = $2
-               AND action <> 'opt_out'
-               AND first_dispatch_intent_at IS NULL
-               AND status IN ('pending', 'in_flight')`,
-            [tenantId, conversationId]
+            `UPDATE action_authorizations a SET status = 'invalidated_before_dispatch'
+             FROM operations o WHERE o.tenant_id = $1 AND o.conversation_id = $2 AND o.action <> 'opt_out'
+               AND o.first_dispatch_intent_at IS NULL AND o.status NOT IN ('succeeded','failed','skipped','cancelled')
+               AND a.tenant_id = o.tenant_id AND a.id = o.authorization_id`, [tenantId, conversationId]
           );
           await client.query(
-            `UPDATE operations
-             SET status = 'unknown', suppressed_by_withdrawal = TRUE,
-                 disposition = 'needs_review', next_action_at = NULL,
-                 updated_at = clock_timestamp()
-             WHERE tenant_id = $1 AND conversation_id = $2
-               AND action <> 'opt_out'
-               AND first_dispatch_intent_at IS NOT NULL`,
-            [tenantId, conversationId]
+            `UPDATE outbox_events e SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
+             FROM operations o WHERE o.tenant_id = $1 AND o.conversation_id = $2 AND o.action <> 'opt_out'
+               AND o.first_dispatch_intent_at IS NULL AND o.status NOT IN ('succeeded','failed','skipped','cancelled')
+               AND e.tenant_id = o.tenant_id AND e.operation_id = o.id AND e.status <> 'cancelled'`, [tenantId, conversationId]
+          );
+          await client.query(
+            `UPDATE outbox_events e SET status = 'unknown', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
+             FROM operations o WHERE o.tenant_id = $1 AND o.conversation_id = $2 AND o.action <> 'opt_out'
+               AND o.first_dispatch_intent_at IS NOT NULL AND o.status NOT IN ('succeeded','failed','skipped','cancelled')
+               AND e.tenant_id = o.tenant_id AND e.operation_id = o.id AND e.status IN ('pending','in_flight','dead_letter')`, [tenantId, conversationId]
+          );
+          await client.query(
+            `UPDATE operations SET status = 'cancelled', updated_at = clock_timestamp()
+             WHERE tenant_id = $1 AND conversation_id = $2 AND action <> 'opt_out'
+               AND first_dispatch_intent_at IS NULL AND status NOT IN ('succeeded','failed','skipped','cancelled')`, [tenantId, conversationId]
+          );
+          await client.query(
+            `UPDATE operations SET status = CASE WHEN status IN ('pending','in_flight','blocked') THEN 'unknown' ELSE status END,
+                 suppressed_by_withdrawal = TRUE, disposition = 'needs_review', next_action_at = NULL, updated_at = clock_timestamp()
+             WHERE tenant_id = $1 AND conversation_id = $2 AND action <> 'opt_out'
+               AND first_dispatch_intent_at IS NOT NULL AND status NOT IN ('succeeded','failed','skipped','cancelled')`, [tenantId, conversationId]
           );
 
           const nextState = stopClassification === "explicit_stop" ? "OPTED_OUT" : "HUMAN_TAKEOVER";
@@ -1833,6 +1990,7 @@ export class PostgresConversationStore implements ConversationStore {
             const existingOptOut = await client.query<{ id: string }>(
               `SELECT id FROM operations
                WHERE tenant_id = $1 AND shipment_id = $2 AND action = 'opt_out'
+                 AND status IN ('pending','in_flight','verifying','blocked','unknown','succeeded','skipped')
                LIMIT 1`,
               [tenantId, conv.awb]
             );
@@ -1865,7 +2023,7 @@ export class PostgresConversationStore implements ConversationStore {
                    id, tenant_id, conversation_id, shipment_id, action, authorization_id,
                    idempotency_key, request_payload_encrypted, request_payload_hash, status
                  ) VALUES ($1,$2,$3,$4,'opt_out',$5,$6,$7,$8,'pending')
-                 ON CONFLICT (tenant_id, shipment_id) WHERE action = 'opt_out' DO NOTHING
+                 ON CONFLICT (tenant_id, shipment_id) WHERE action = 'opt_out' AND status IN ('pending','in_flight','verifying','blocked','unknown','succeeded','skipped') DO NOTHING
                  RETURNING id`,
                 [
                   opId,
@@ -2239,14 +2397,7 @@ export class PostgresConversationStore implements ConversationStore {
               op.next_action_at ?? null,
             ]
           );
-          const row = res.rows[0];
-          return {
-            ...row,
-            created_at: toIso(row.created_at as string | Date),
-            updated_at: toIso(row.updated_at as string | Date),
-            first_dispatch_intent_at: toIsoOrNull(row.first_dispatch_intent_at as string | Date | null),
-            next_action_at: toIsoOrNull(row.next_action_at as string | Date | null),
-          } as unknown as Awaited<ReturnType<StoreTx["createOperation"]>>;
+          return mapOperationRecord(res.rows[0]) as Awaited<ReturnType<StoreTx["createOperation"]>>;
         } catch (err) {
           if (getPgErrorCode(err) === "23505") {
             throw new PersistenceInvariantError("Duplicate operation identity or idempotency key");
@@ -2262,13 +2413,7 @@ export class PostgresConversationStore implements ConversationStore {
         );
         const row = res.rows[0];
         if (!row) return null;
-        return {
-          ...row,
-          created_at: toIso(row.created_at as string | Date),
-          updated_at: toIso(row.updated_at as string | Date),
-          first_dispatch_intent_at: toIsoOrNull(row.first_dispatch_intent_at as string | Date | null),
-          next_action_at: toIsoOrNull(row.next_action_at as string | Date | null),
-        } as unknown as Awaited<ReturnType<StoreTx["getOperation"]>>;
+        return mapOperationRecord(row) as Awaited<ReturnType<StoreTx["getOperation"]>>;
       },
 
       listOperationsForConversation: async (tenantId, conversationId) => {
@@ -2278,13 +2423,7 @@ export class PostgresConversationStore implements ConversationStore {
            ORDER BY created_at ASC, id ASC`,
           [tenantId, conversationId]
         );
-        return res.rows.map((row) => ({
-          ...row,
-          created_at: toIso(row.created_at as string | Date),
-          updated_at: toIso(row.updated_at as string | Date),
-          first_dispatch_intent_at: toIsoOrNull(row.first_dispatch_intent_at as string | Date | null),
-          next_action_at: toIsoOrNull(row.next_action_at as string | Date | null),
-        })) as unknown as Awaited<ReturnType<StoreTx["listOperationsForConversation"]>>;
+        return res.rows.map((row) => mapOperationRecord(row)) as unknown as Awaited<ReturnType<StoreTx["listOperationsForConversation"]>>;
       },
 
       updateOperationStatus: async ({
@@ -2296,13 +2435,29 @@ export class PostgresConversationStore implements ConversationStore {
         disposition,
         nextActionAt,
       }) => {
+        if (status === "succeeded" && !tmsVerified) throw new PersistenceInvariantError("succeeded requires tms_verified=true");
+        if (status !== "succeeded" && tmsVerified) throw new PersistenceInvariantError(`${status} cannot have tms_verified=true`);
+        const currentRes = await client.query<{ status: OperationStatus }>(`SELECT status FROM operations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, operationId]);
+        const currentStatus = currentRes.rows[0]?.status;
+        if (!currentStatus) throw new PersistenceInvariantError("Operation not found for tenant");
+        const allowedTransitions: Record<OperationStatus, Set<OperationStatus>> = {
+          pending: new Set(["in_flight", "skipped", "cancelled", "failed"]),
+          in_flight: new Set(["pending", "verifying", "blocked", "succeeded", "failed", "cancelled", "unknown"]),
+          verifying: new Set(["succeeded", "unknown"]),
+          blocked: new Set(["pending", "cancelled", "unknown"]),
+          unknown: new Set(["succeeded", "pending", "unknown"]),
+          succeeded: new Set(), failed: new Set(), skipped: new Set(), cancelled: new Set(),
+        };
+        if (!allowedTransitions[currentStatus as OperationStatus].has(status)) throw new PersistenceInvariantError(`Invalid operation transition: ${currentStatus} -> ${status}`);
         const res = await client.query<Record<string, unknown>>(
           `UPDATE operations
            SET status = $3,
                tms_verified = $4,
+               verification_status = CASE WHEN $3 = 'succeeded' THEN 'verified' ELSE verification_status END,
                last_error_code = $5,
                disposition = COALESCE($6, disposition),
-               next_action_at = $7,
+               next_action_at = CASE WHEN $7 THEN $8::timestamptz ELSE next_action_at END,
+               verified_at = CASE WHEN $3 = 'succeeded' THEN clock_timestamp() ELSE verified_at END,
                updated_at = clock_timestamp()
            WHERE tenant_id = $1 AND id = $2
            RETURNING *`,
@@ -2313,6 +2468,7 @@ export class PostgresConversationStore implements ConversationStore {
             tmsVerified,
             errorCode ?? null,
             disposition ?? null,
+            nextActionAt !== undefined,
             nextActionAt ?? null,
           ]
         );
@@ -2320,13 +2476,7 @@ export class PostgresConversationStore implements ConversationStore {
         if (!row) {
           throw new PersistenceInvariantError("Operation not found for tenant");
         }
-        return {
-          ...row,
-          created_at: toIso(row.created_at as string | Date),
-          updated_at: toIso(row.updated_at as string | Date),
-          first_dispatch_intent_at: toIsoOrNull(row.first_dispatch_intent_at as string | Date | null),
-          next_action_at: toIsoOrNull(row.next_action_at as string | Date | null),
-        } as unknown as Awaited<ReturnType<StoreTx["updateOperationStatus"]>>;
+        return mapOperationRecord(row) as Awaited<ReturnType<StoreTx["updateOperationStatus"]>>;
       },
 
       createConfirmedOperationAtomic: async ({
@@ -2462,13 +2612,7 @@ export class PostgresConversationStore implements ConversationStore {
             created_at: toIso(authRow.created_at as string | Date),
             expires_at: toIsoOrNull(authRow.expires_at as string | Date | null),
           },
-          operation: {
-            ...opRow,
-            created_at: toIso(opRow.created_at as string | Date),
-            updated_at: toIso(opRow.updated_at as string | Date),
-            first_dispatch_intent_at: toIsoOrNull(opRow.first_dispatch_intent_at as string | Date | null),
-            next_action_at: toIsoOrNull(opRow.next_action_at as string | Date | null),
-          },
+          operation: mapOperationRecord(opRow),
           outbox: {
             ...obRow,
             lease_expires_at: toIsoOrNull(obRow.lease_expires_at as string | Date | null),
@@ -2662,44 +2806,923 @@ export class PostgresConversationStore implements ConversationStore {
       // ---------------------------------------------------------------------
       // Remaining StoreTx methods — implemented in Stage 4B-C2 / 4B-C3
       // ---------------------------------------------------------------------
-      recordOperationAttempt: notImplemented("recordOperationAttempt"),
-      getOperationAttempt: notImplemented("getOperationAttempt"),
-      handleStopForOperations: notImplemented("handleStopForOperations"),
-      handleHumanTakeoverForOperations: notImplemented("handleHumanTakeoverForOperations"),
-      createOperationAttempt: notImplemented("createOperationAttempt"),
-      recordAttemptDispatchIntent: notImplemented("recordAttemptDispatchIntent"),
-      completeOperationAttempt: notImplemented("completeOperationAttempt"),
-      listOperationAttempts: notImplemented("listOperationAttempts"),
-      listOperationAttemptEvents: notImplemented("listOperationAttemptEvents"),
-      applyRateLimitDeferral: notImplemented("applyRateLimitDeferral"),
-      recoverBlockedOperation: notImplemented("recoverBlockedOperation"),
-      retryUnknownOperation: notImplemented("retryUnknownOperation"),
-      recordAttemptExternalResult: notImplemented("recordAttemptExternalResult"),
-      getAttemptExternalResult: notImplemented("getAttemptExternalResult"),
-      listUnresolvedExternalResultConflicts: notImplemented("listUnresolvedExternalResultConflicts"),
-      recordExternalResultConflictResolution: notImplemented("recordExternalResultConflictResolution"),
-      enqueueReconciliationJob: notImplemented("enqueueReconciliationJob"),
-      claimReconciliationLeaseOnly: notImplemented("claimReconciliationLeaseOnly"),
-      getReconciliationJob: notImplemented("getReconciliationJob"),
-      getReconciliationJobForOperation: notImplemented("getReconciliationJobForOperation"),
-      recordReadBackStart: notImplemented("recordReadBackStart"),
-      appendReadBackObservation: notImplemented("appendReadBackObservation"),
-      listReadBackObservations: notImplemented("listReadBackObservations"),
-      applyReconciliationResult: notImplemented("applyReconciliationResult"),
-      reserveReminderJob: notImplemented("reserveReminderJob"),
-      cancelReminderForConversation: notImplemented("cancelReminderForConversation"),
-      claimNextReminderJob: notImplemented("claimNextReminderJob"),
-      completeReminderJob: notImplemented("completeReminderJob"),
-      linkReminderToOutbox: notImplemented("linkReminderToOutbox"),
-      appendTimelineEvent: notImplemented("appendTimelineEvent"),
-      claimOutboundMessageLeaseOnly: notImplemented("claimOutboundMessageLeaseOnly"),
-      authorizeOutboundAttemptAtomic: notImplemented("authorizeOutboundAttemptAtomic"),
-      recordOutboundAttemptResult: notImplemented("recordOutboundAttemptResult"),
-      markOutboundAttemptUncertainOnRecovery: notImplemented("markOutboundAttemptUncertainOnRecovery"),
-      listOutboundAttempts: notImplemented("listOutboundAttempts"),
-      correlateAcceptedOutboundAttempt: notImplemented("correlateAcceptedOutboundAttempt"),
-      cancelEligibleRemindersOnInboundReply: notImplemented("cancelEligibleRemindersOnInboundReply"),
-      applyControlWithdrawalToOutbound: notImplemented("applyControlWithdrawalToOutbound"),
+      recordOperationAttempt: async ({ tenantId, operationId, errorCode }) => {
+        const res = await client.query<Record<string, unknown>>(
+          `UPDATE operations
+           SET attempts = attempts + 1,
+               last_error_code = CASE WHEN $3::boolean THEN $4 ELSE last_error_code END,
+               updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2
+             AND status NOT IN ('succeeded', 'failed', 'skipped')
+           RETURNING *`,
+          [tenantId, operationId, errorCode !== undefined, errorCode ?? null]
+        );
+        if (!res.rows[0]) {
+          const exists = await client.query(
+            `SELECT status FROM operations WHERE tenant_id = $1 AND id = $2`,
+            [tenantId, operationId]
+          );
+          if (!exists.rows[0]) throw new PersistenceInvariantError("Operation not found for tenant");
+          throw new PersistenceInvariantError(`Cannot record attempt on terminal operation status: ${String(exists.rows[0].status)}`);
+        }
+        return mapOperationRecord(res.rows[0]) as Awaited<ReturnType<StoreTx["recordOperationAttempt"]>>;
+      },
+
+      getOperationAttempt: async (tenantId, attemptId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2`,
+          [tenantId, attemptId]
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        return {
+          ...row,
+          started_at: toIso(row.started_at as Date | string),
+          dispatch_intent_at: toIsoOrNull(row.dispatch_intent_at as Date | string | null),
+          completed_at: toIsoOrNull(row.completed_at as Date | string | null),
+          attempt_number: Number(row.attempt_number),
+          lease_token: Number(row.lease_token),
+        } as unknown as Awaited<ReturnType<StoreTx["getOperationAttempt"]>>;
+      },
+
+      handleStopForOperations: async ({ tenantId, conversationId, stopSourceEventId, newAuthorizationId, newOperationId, newOutboxId, newIdempotencyKey, emptyPayloadEncrypted, emptyPayloadHash, timelineEventId }) => {
+        const convPeek = await client.query<{ awb: string }>(`SELECT awb FROM conversations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, conversationId]);
+        if (!convPeek.rows[0]) throw new PersistenceInvariantError("Referenced conversation does not exist for tenant");
+        await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`opt_out:${tenantId}:${convPeek.rows[0].awb}`]);
+        await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [`op_idem:${tenantId}:${newIdempotencyKey}`]);
+        const withdrawn = await withdrawExistingOperations(tenantId, conversationId, true);
+        const existing = withdrawn.operations.find((op) => op.action === "opt_out" && ["pending", "in_flight", "verifying", "blocked", "unknown", "succeeded", "skipped"].includes(String(op.status)));
+        if (existing) return { cancelledOperationIds: withdrawn.cancelledOperationIds, suppressedOperationIds: withdrawn.suppressedOperationIds, optOutOperation: mapOperationRecord(existing), reusedExistingOptOut: true };
+        const conv = withdrawn.conv;
+        try {
+          await client.query(
+            `INSERT INTO action_authorizations (id, tenant_id, conversation_id, ndr_id, shipment_id, action, status, source_event_id, initiated_by, canonical_schema_version, normalized_payload_hash, conversation_version)
+             VALUES ($1,$2,$3,$4,$5,'opt_out','consumed',$6,'customer','tms-payload-v1',$7,$8)`,
+            [newAuthorizationId, tenantId, conversationId, conv.ndr_id, conv.awb, stopSourceEventId, emptyPayloadHash, conv.version]
+          );
+          const opRes = await client.query<Record<string, unknown>>(
+            `INSERT INTO operations (id, tenant_id, conversation_id, shipment_id, action, authorization_id, idempotency_key, canonical_schema_version, normalized_payload_hash, request_payload_encrypted, request_payload_hash, status, disposition, suppressed_by_withdrawal, verification_status, tms_verified, attempts, last_error_code, next_action_at)
+             VALUES ($1,$2,$3,$4,'opt_out',$5,$6,'tms-payload-v1',$7,$8,$7,'pending','none',FALSE,'unverified',FALSE,0,NULL,clock_timestamp()) RETURNING *`,
+            [newOperationId, tenantId, conversationId, conv.awb, newAuthorizationId, newIdempotencyKey, emptyPayloadHash, emptyPayloadEncrypted]
+          );
+          await client.query(
+            `INSERT INTO outbox_events (id, tenant_id, conversation_id, kind, operation_id, provider_idempotent, dispatch_metadata, status, max_attempts, next_run_at)
+             VALUES ($1,$2,$3,'tms_operation',$4,TRUE,'{}'::jsonb,'pending',3,clock_timestamp())`, [newOutboxId, tenantId, conversationId, newOperationId]
+          );
+          await client.query(
+            `INSERT INTO timeline_events (id, tenant_id, conversation_id, awb, event_type, payload) VALUES ($1,$2,$3,$4,'ACTION_PENDING',$5::jsonb)`,
+            [timelineEventId, tenantId, conversationId, conv.awb, JSON.stringify({ action: "opt_out", operation_id: newOperationId, idempotency_key: newIdempotencyKey })]
+          );
+          return { cancelledOperationIds: withdrawn.cancelledOperationIds, suppressedOperationIds: withdrawn.suppressedOperationIds, optOutOperation: mapOperationRecord(opRes.rows[0]), reusedExistingOptOut: false };
+        } catch (err) {
+          if (getPgErrorCode(err) === "23505") throw new PersistenceInvariantError("Duplicate opt_out operation or idempotency key");
+          throw err;
+        }
+      },
+      handleHumanTakeoverForOperations: async ({ tenantId, conversationId }) => {
+        const withdrawn = await withdrawExistingOperations(tenantId, conversationId);
+        return { cancelledOperationIds: withdrawn.cancelledOperationIds, suppressedOperationIds: withdrawn.suppressedOperationIds };
+      },
+
+      createOperationAttempt: async ({ attemptId, startEventId, tenantId, operationId, outboxId, claim }) => {
+        // Rev 4 order: operation (3) before outbox (5); attempt/event rows follow their parents.
+        const opRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, operationId]
+        );
+        const op = opRes.rows[0];
+        if (!op) throw new PersistenceInvariantError("Operation not found for tenant");
+        if (op.status !== "in_flight") throw new PersistenceInvariantError(`Operation must be in_flight to start an attempt, got ${String(op.status)}`);
+        if (op.suppressed_by_withdrawal === true && op.action !== "opt_out") throw new PersistenceInvariantError("Operation is suppressed by withdrawal");
+        const outRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2 AND operation_id = $3 AND lease_expires_at > clock_timestamp() FOR UPDATE`,
+          [tenantId, outboxId, operationId]
+        );
+        const outbox = outRes.rows[0];
+        if (!outbox || outbox.status !== "in_flight" || outbox.lease_owner !== claim.workerId || Number(outbox.lease_token) !== claim.leaseToken) {
+          throw new PersistenceInvariantError("Outbox claim is not active");
+        }
+        const duplicate = await client.query(
+          `SELECT 1 FROM operation_attempts WHERE tenant_id = $1 AND operation_id = $2 AND lease_token = $3`,
+          [tenantId, operationId, claim.leaseToken]
+        );
+        if (duplicate.rows[0]) throw new PersistenceInvariantError("An operation attempt already exists for this outbox lease");
+        const eventDuplicate = await client.query(`SELECT 1 FROM operation_attempt_events WHERE id = $1`, [startEventId]);
+        if (eventDuplicate.rows[0]) throw new PersistenceInvariantError(`Duplicate attempt event_id: ${startEventId}`);
+        const updated = await client.query<Record<string, unknown>>(
+          `UPDATE operations SET attempts = attempts + 1, updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 RETURNING attempts`,
+          [tenantId, operationId]
+        );
+        const attemptNumber = Number(updated.rows[0].attempts);
+        const ins = await client.query<Record<string, unknown>>(
+          `INSERT INTO operation_attempts
+             (attempt_id, tenant_id, operation_id, outbox_id, lease_owner, lease_token, attempt_number, outcome)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'started') RETURNING *`,
+          [attemptId, tenantId, operationId, outboxId, claim.workerId, claim.leaseToken, attemptNumber]
+        );
+        await client.query(
+          `INSERT INTO operation_attempt_events (id, tenant_id, operation_id, attempt_id, event_type, payload)
+           VALUES ($1,$2,$3,$4,'ATTEMPT_STARTED','{}'::jsonb)`,
+          [startEventId, tenantId, operationId, attemptId]
+        );
+        const row = ins.rows[0];
+        return { ...row, started_at: toIso(row.started_at as Date | string), dispatch_intent_at: null, completed_at: null, attempt_number: attemptNumber, lease_token: claim.leaseToken } as unknown as Awaited<ReturnType<StoreTx["createOperationAttempt"]>>;
+      },
+
+      recordAttemptDispatchIntent: async ({ tenantId, attemptId, outboxId, claim, eventId }) => {
+        const lookup = await client.query<Record<string, unknown>>(
+          `SELECT operation_id FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2`,
+          [tenantId, attemptId]
+        );
+        const operationId = lookup.rows[0]?.operation_id;
+        if (!operationId) throw new PersistenceInvariantError("Attempt not found for tenant");
+        const opRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, operationId]
+        );
+        const op = opRes.rows[0];
+        if (!op) throw new PersistenceInvariantError("Operation not found for tenant");
+        const outRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2 AND operation_id = $3 AND lease_expires_at > clock_timestamp() FOR UPDATE`, [tenantId, outboxId, operationId]
+        );
+        const outbox = outRes.rows[0];
+        if (!outbox || outbox.status !== "in_flight" || outbox.lease_owner !== claim.workerId || Number(outbox.lease_token) !== claim.leaseToken) throw new PersistenceInvariantError("Outbox claim is not active");
+        if (op.status !== "in_flight") throw new PersistenceInvariantError(`Operation must be in_flight to record dispatch intent, got ${String(op.status)}`);
+        if (op.suppressed_by_withdrawal === true && op.action !== "opt_out") throw new PersistenceInvariantError("Operation is suppressed by withdrawal");
+        const attRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2 FOR UPDATE`, [tenantId, attemptId]
+        );
+        const att = attRes.rows[0];
+        if (!att || Number(att.lease_token) !== claim.leaseToken || att.outbox_id !== outboxId) throw new PersistenceInvariantError("Attempt lease token does not match the active outbox claim");
+        if (att.outcome !== "started" || att.completed_at !== null || att.dispatch_intent_at !== null) throw new PersistenceInvariantError("Dispatch intent requires an incomplete started attempt");
+        const eventDuplicate = await client.query(`SELECT 1 FROM operation_attempt_events WHERE id = $1`, [eventId]);
+        if (eventDuplicate.rows[0]) throw new PersistenceInvariantError(`Duplicate attempt event_id: ${eventId}`);
+        const upd = await client.query<Record<string, unknown>>(
+          `UPDATE operation_attempts SET dispatch_intent_at = clock_timestamp() WHERE tenant_id = $1 AND attempt_id = $2 RETURNING *`, [tenantId, attemptId]
+        );
+        const opUpd = await client.query<Record<string, unknown>>(
+          `UPDATE operations SET first_dispatch_intent_at = COALESCE(first_dispatch_intent_at, clock_timestamp()), updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, operationId]
+        );
+        await client.query(
+          `INSERT INTO operation_attempt_events (id, tenant_id, operation_id, attempt_id, event_type, payload)
+           VALUES ($1,$2,$3,$4,'ATTEMPT_DISPATCH_INTENT','{}'::jsonb)`, [eventId, tenantId, operationId, attemptId]
+        );
+        const a = upd.rows[0]; const o = opUpd.rows[0];
+        return {
+          attempt: { ...a, started_at: toIso(a.started_at as Date | string), dispatch_intent_at: toIso(a.dispatch_intent_at as Date | string), completed_at: toIsoOrNull(a.completed_at as Date | string | null), attempt_number: Number(a.attempt_number), lease_token: Number(a.lease_token) },
+          operation: mapOperationRecord(o),
+        } as unknown as Awaited<ReturnType<StoreTx["recordAttemptDispatchIntent"]>>;
+      },
+
+      completeOperationAttempt: async ({ tenantId, attemptId, eventId, eventType, outcome, httpStatus, errorCode }) => {
+        const allowed: Record<string, string[]> = {
+          ATTEMPT_STARTED: ["started"],
+          ATTEMPT_DISPATCH_INTENT: ["started"],
+          ATTEMPT_CANCELLED_BEFORE_DISPATCH: ["cancelled_before_dispatch"],
+          ATTEMPT_SUPPRESSED_BEFORE_DISPATCH: ["suppressed_before_dispatch"],
+          ATTEMPT_RATE_LIMITED: ["rate_limited"],
+          ATTEMPT_BLOCKED: ["blocked"],
+          ATTEMPT_UNKNOWN: ["unknown", "timeout", "network_error"],
+          ATTEMPT_HTTP_RESULT: ["accepted", "rejected", "rate_limited", "blocked", "unknown"],
+          ATTEMPT_COMPLETED: ["accepted", "rejected", "blocked", "rate_limited", "timeout", "network_error", "unknown"],
+        };
+        if (!allowed[eventType]?.includes(outcome)) throw new PersistenceInvariantError(`Invalid event_type/outcome pair: ${eventType} / ${outcome}`);
+        if (outcome === "rate_limited" && (httpStatus !== 429)) throw new PersistenceInvariantError("A rate_limited attempt must record HTTP status 429");
+        const attemptLookup = await client.query<{ operation_id: string }>(`SELECT operation_id FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2`, [tenantId, attemptId]);
+        if (!attemptLookup.rows[0]) throw new PersistenceInvariantError("Attempt not found for tenant");
+        await client.query(`SELECT id FROM operations WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE`, [tenantId, attemptLookup.rows[0].operation_id]);
+        const attRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2 FOR UPDATE`, [tenantId, attemptId]
+        );
+        const att = attRes.rows[0];
+        if (!att) throw new PersistenceInvariantError("Attempt not found for tenant");
+        if (att.outcome !== "started" || att.completed_at !== null) throw new PersistenceInvariantError(`Attempt ${attemptId} is already completed (${String(att.outcome)}) and immutable`);
+        if (outcome === "rate_limited" && att.dispatch_intent_at === null) throw new PersistenceInvariantError("A rate_limited attempt requires a persisted dispatch intent");
+        if (["cancelled_before_dispatch", "suppressed_before_dispatch"].includes(outcome) && att.dispatch_intent_at !== null) throw new PersistenceInvariantError("Cannot mark attempt aborted before dispatch after dispatch_intent_at is set");
+        const dup = await client.query(`SELECT 1 FROM operation_attempt_events WHERE id = $1`, [eventId]);
+        if (dup.rows[0]) throw new PersistenceInvariantError(`Duplicate attempt event_id: ${eventId}`);
+        const upd = await client.query<Record<string, unknown>>(
+          `UPDATE operation_attempts SET outcome = $3, http_status = $4, error_code = $5, completed_at = clock_timestamp()
+           WHERE tenant_id = $1 AND attempt_id = $2 RETURNING *`, [tenantId, attemptId, outcome, httpStatus ?? null, errorCode ?? null]
+        );
+        const a = upd.rows[0];
+        await client.query(
+          `INSERT INTO operation_attempt_events (id, tenant_id, operation_id, attempt_id, event_type, http_status, error_code, payload)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'{}'::jsonb)`,
+          [eventId, tenantId, a.operation_id, attemptId, eventType, httpStatus ?? null, errorCode ?? null]
+        );
+        return { ...a, started_at: toIso(a.started_at as Date | string), dispatch_intent_at: toIsoOrNull(a.dispatch_intent_at as Date | string | null), completed_at: toIso(a.completed_at as Date | string), attempt_number: Number(a.attempt_number), lease_token: Number(a.lease_token) } as unknown as Awaited<ReturnType<StoreTx["completeOperationAttempt"]>>;
+      },
+
+      listOperationAttempts: async (tenantId, operationId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operation_attempts WHERE tenant_id = $1 AND operation_id = $2 ORDER BY attempt_number ASC`, [tenantId, operationId]
+        );
+        return res.rows.map((row) => ({ ...row, started_at: toIso(row.started_at as Date | string), dispatch_intent_at: toIsoOrNull(row.dispatch_intent_at as Date | string | null), completed_at: toIsoOrNull(row.completed_at as Date | string | null), attempt_number: Number(row.attempt_number), lease_token: Number(row.lease_token) })) as unknown as Awaited<ReturnType<StoreTx["listOperationAttempts"]>>;
+      },
+
+      listOperationAttemptEvents: async (tenantId, operationId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT id AS event_id, tenant_id, operation_id, attempt_id, event_type, http_status, error_code, created_at AS recorded_at
+           FROM operation_attempt_events WHERE tenant_id = $1 AND operation_id = $2 ORDER BY created_at ASC, id ASC`, [tenantId, operationId]
+        );
+        return res.rows.map((row) => ({ ...row, recorded_at: toIso(row.recorded_at as Date | string) })) as unknown as Awaited<ReturnType<StoreTx["listOperationAttemptEvents"]>>;
+      },
+      applyRateLimitDeferral: async ({ tenantId, operationId, attemptId, outboxId, claim, retryAfterMs, errorCode }) => {
+        if (!Number.isFinite(retryAfterMs) || retryAfterMs < 0) return false;
+        const opRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, operationId]
+        );
+        const op = opRes.rows[0];
+        if (!op || op.status !== "in_flight" || (op.suppressed_by_withdrawal === true && op.action !== "opt_out")) return false;
+        const outRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2 AND operation_id = $3 AND kind = 'tms_operation' AND lease_expires_at > clock_timestamp() FOR UPDATE`, [tenantId, outboxId, operationId]
+        );
+        const outbox = outRes.rows[0];
+        if (!outbox || outbox.status !== "in_flight" || outbox.lease_owner !== claim.workerId || Number(outbox.lease_token) !== claim.leaseToken) return false;
+        const attRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2 AND operation_id = $3 AND dispatch_intent_at <= completed_at AND completed_at <= clock_timestamp()`, [tenantId, attemptId, operationId]
+        );
+        const att = attRes.rows[0];
+        if (!att || Number(att.lease_token) !== claim.leaseToken || Number(att.attempt_number) !== Number(op.attempts) || att.dispatch_intent_at === null || att.completed_at === null || att.outcome !== "rate_limited" || Number(att.http_status) !== 429 || !op.first_dispatch_intent_at) return false;
+        const audit = await client.query(
+          `SELECT 1 FROM operation_attempt_events WHERE tenant_id = $1 AND operation_id = $2 AND attempt_id = $3 AND event_type IN ('ATTEMPT_RATE_LIMITED','ATTEMPT_HTTP_RESULT') AND http_status = 429 LIMIT 1`, [tenantId, operationId, attemptId]
+        );
+        if (!audit.rows[0]) return false;
+        const outUpd = await client.query(
+          `UPDATE outbox_events SET status = 'pending', next_run_at = clock_timestamp() + ($4 * INTERVAL '1 millisecond'), lease_owner = NULL, lease_expires_at = NULL, last_error_code = COALESCE($5,'HTTP_429_NO_MUTATION'), updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 AND lease_owner = $3 AND lease_token = $6 AND lease_expires_at > clock_timestamp()`,
+          [tenantId, outboxId, claim.workerId, retryAfterMs, errorCode ?? null, claim.leaseToken]
+        );
+        if ((outUpd.rowCount ?? 0) !== 1) return false;
+        const upd = await client.query(
+          `UPDATE operations SET status = 'pending', next_action_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond'), last_error_code = COALESCE($4,'HTTP_429_NO_MUTATION'), updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 AND status = 'in_flight'`, [tenantId, operationId, retryAfterMs, errorCode ?? null]
+        );
+        return (upd.rowCount ?? 0) === 1;
+      },
+
+      recoverBlockedOperation: async ({ tenantId, operationId, outboxId, optOutStillRequiredAndUnverified }) => {
+        const opRes = await client.query<Record<string, unknown>>(`SELECT * FROM operations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, operationId]);
+        const op = opRes.rows[0];
+        const outRes = await client.query<Record<string, unknown>>(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2 AND operation_id = $3 FOR UPDATE`, [tenantId, outboxId, operationId]);
+        const outbox = outRes.rows[0];
+        if (!op || !outbox) throw new PersistenceInvariantError("Operation or outbox not found");
+        if (op.status !== "blocked" || outbox.status !== "dead_letter") throw new PersistenceInvariantError(`Expected blocked/dead_letter, got ${String(op.status)}/${String(outbox.status)}`);
+        if (op.action === "opt_out") {
+          if (!optOutStillRequiredAndUnverified) throw new PersistenceInvariantError("opt_out recovery requires still-required and unverified guard");
+        } else if (op.suppressed_by_withdrawal === true) throw new PersistenceInvariantError("Cannot recover non-opt_out operation suppressed by withdrawal");
+        const opUpd = await client.query<Record<string, unknown>>(`UPDATE operations SET status = 'pending', updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, operationId]);
+        const outUpd = await client.query<Record<string, unknown>>(`UPDATE outbox_events SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, next_run_at = clock_timestamp(), updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, outboxId]);
+        const mapOutbox = (row: Record<string, unknown>) => ({ ...row, lease_expires_at: toIsoOrNull(row.lease_expires_at as Date | string | null), next_run_at: toIso(row.next_run_at as Date | string), created_at: toIso(row.created_at as Date | string), updated_at: toIso(row.updated_at as Date | string) });
+        return { operation: mapOperationRecord(opUpd.rows[0]), outbox: mapOutbox(outUpd.rows[0]) } as unknown as Awaited<ReturnType<StoreTx["recoverBlockedOperation"]>>;
+      },
+
+      retryUnknownOperation: async ({ tenantId, operationId, outboxId, notAppliedProven, idempotencyVerified, optOutStillRequiredAndUnverified, nextRunAtIso }) => {
+        const opRes = await client.query<Record<string, unknown>>(`SELECT * FROM operations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, operationId]);
+        const op = opRes.rows[0];
+        const outRes = await client.query<Record<string, unknown>>(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2 AND operation_id = $3 FOR UPDATE`, [tenantId, outboxId, operationId]);
+        const outbox = outRes.rows[0];
+        if (!op || !outbox) throw new PersistenceInvariantError("Operation or outbox not found");
+        if (op.status !== "unknown" || outbox.status !== "unknown") throw new PersistenceInvariantError(`Expected unknown/unknown, got ${String(op.status)}/${String(outbox.status)}`);
+        if (!notAppliedProven || !idempotencyVerified) throw new PersistenceInvariantError("Retry from unknown requires proven non-application and verified TMS idempotency");
+        if (op.action === "opt_out") {
+          if (!optOutStillRequiredAndUnverified) throw new PersistenceInvariantError("opt_out retry from unknown requires still-required and unverified guard");
+        } else if (op.suppressed_by_withdrawal === true) throw new PersistenceInvariantError("Cannot retry non-opt_out operation suppressed by withdrawal");
+        const opUpd = await client.query<Record<string, unknown>>(`UPDATE operations SET status = 'pending', next_action_at = COALESCE($3::timestamptz, clock_timestamp()), updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, operationId, nextRunAtIso ?? null]);
+        const outUpd = await client.query<Record<string, unknown>>(`UPDATE outbox_events SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, next_run_at = COALESCE($3::timestamptz, clock_timestamp()), updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, outboxId, nextRunAtIso ?? null]);
+        const mapOutbox = (row: Record<string, unknown>) => ({ ...row, lease_expires_at: toIsoOrNull(row.lease_expires_at as Date | string | null), next_run_at: toIso(row.next_run_at as Date | string), created_at: toIso(row.created_at as Date | string), updated_at: toIso(row.updated_at as Date | string) });
+        return { operation: mapOperationRecord(opUpd.rows[0]), outbox: mapOutbox(outUpd.rows[0]) } as unknown as Awaited<ReturnType<StoreTx["retryUnknownOperation"]>>;
+      },
+      recordAttemptExternalResult: async ({ tenantId, attemptId, operationId, category, httpStatus, responseFingerprint }) => {
+        const attemptLookup = await client.query<{ operation_id: string }>(`SELECT operation_id FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2`, [tenantId, attemptId]);
+        if (!attemptLookup.rows[0]) throw new PersistenceInvariantError("Attempt not found for tenant");
+        const owner = await client.query(`SELECT id FROM operations WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE`, [tenantId, operationId]);
+        if (!owner.rows[0] || attemptLookup.rows[0].operation_id !== operationId) throw new PersistenceInvariantError("Attempt does not belong to specified operation");
+        const check = await client.query<Record<string, unknown>>(
+          `SELECT attempt_id, operation_id, dispatch_intent_at FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2 FOR KEY SHARE`, [tenantId, attemptId]
+        );
+        const attempt = check.rows[0];
+        if (!attempt) throw new PersistenceInvariantError("Attempt not found for tenant");
+        if (attempt.operation_id !== operationId) throw new PersistenceInvariantError("Attempt does not belong to specified operation");
+        if (attempt.dispatch_intent_at === null) throw new PersistenceInvariantError("Cannot record external result before attempt dispatch intent is committed");
+        const ins = await client.query<{ attempt_id: string; operation_id: string; tenant_id: string; category: ExternalResultCategory; http_status: number | null; response_fingerprint: string | null; recorded_at: Date | string }>(
+          `INSERT INTO external_results (attempt_id, tenant_id, operation_id, category, http_status, response_fingerprint)
+           VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (attempt_id) DO NOTHING RETURNING *`,
+          [attemptId, tenantId, operationId, category, httpStatus, responseFingerprint]
+        );
+        if (ins.rows[0]) {
+          const row = ins.rows[0];
+          return { result: "inserted" as const, record: { event_id: `ext:${attemptId}`, attempt_id: attemptId, operation_id: operationId, tenant_id: tenantId, category: row.category, http_status: row.http_status === null ? null : Number(row.http_status), response_fingerprint: row.response_fingerprint, observed_at: toIso(row.recorded_at as Date | string) } };
+        }
+        const existingRes = await client.query<{ attempt_id: string; operation_id: string; tenant_id: string; category: ExternalResultCategory; http_status: number | null; response_fingerprint: string | null; recorded_at: Date | string }>(
+          `SELECT * FROM external_results WHERE tenant_id = $1 AND attempt_id = $2`, [tenantId, attemptId]
+        );
+        const existing = existingRes.rows[0];
+        if (!existing) throw new PersistenceInvariantError("External result insert raced without a visible original record");
+        const record = { event_id: `ext:${attemptId}`, attempt_id: attemptId, operation_id: existing.operation_id, tenant_id: tenantId, category: existing.category, http_status: existing.http_status === null ? null : Number(existing.http_status), response_fingerprint: existing.response_fingerprint, observed_at: toIso(existing.recorded_at as Date | string) };
+        if (existing.operation_id === operationId && existing.category === category && (existing.http_status === null ? null : Number(existing.http_status)) === httpStatus && existing.response_fingerprint === responseFingerprint) return { result: "duplicate_idempotent" as const, record };
+        const conflictId = `conflict:${tenantId}:${attemptId}:${category}:${httpStatus ?? "null"}:${responseFingerprint ?? "null"}`;
+        type ConflictRow = {
+          id: string;
+          attempt_id: string;
+          operation_id: string;
+          tenant_id: string;
+          existing_category: ExternalResultCategory | null;
+          conflicting_category: ExternalResultCategory | null;
+          existing_http_status: number | null;
+          conflicting_http_status: number | null;
+          error_code: string;
+          detected_at: Date | string;
+        };
+        const conflictIns = await client.query<ConflictRow>(
+          `INSERT INTO external_result_conflicts (id, tenant_id, attempt_id, operation_id, original_fingerprint, conflicting_fingerprint, existing_category, conflicting_category, existing_http_status, conflicting_http_status, error_code)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'EXTERNAL_RESULT_CONFLICT') ON CONFLICT (id) DO NOTHING RETURNING *`,
+          [conflictId, tenantId, attemptId, operationId, existing.response_fingerprint, responseFingerprint, existing.category, category, existing.http_status, httpStatus]
+        );
+        const conflictRow = conflictIns.rows[0] ?? (await client.query<ConflictRow>(`SELECT * FROM external_result_conflicts WHERE tenant_id = $1 AND id = $2`, [tenantId, conflictId])).rows[0];
+        if (!conflictRow || typeof conflictRow.id !== "string" || !conflictRow.id.trim()) {
+          throw new PersistenceInvariantError("External result conflict insert raced without a visible conflict record");
+        }
+        const conflict = { conflict_id: conflictRow.id, attempt_id: conflictRow.attempt_id, operation_id: conflictRow.operation_id, tenant_id: conflictRow.tenant_id, existing_category: conflictRow.existing_category ?? existing.category, conflicting_category: conflictRow.conflicting_category ?? category, existing_http_status: conflictRow.existing_http_status === null ? null : Number(conflictRow.existing_http_status), conflicting_http_status: conflictRow.conflicting_http_status === null ? null : Number(conflictRow.conflicting_http_status), error_code: conflictRow.error_code, observed_at: toIso(conflictRow.detected_at), resolved_at: null };
+        return { result: "conflict_recorded" as const, record, conflict };
+      },
+
+      getAttemptExternalResult: async (tenantId, attemptId) => {
+        const res = await client.query<{ attempt_id: string; operation_id: string; tenant_id: string; category: ExternalResultCategory; http_status: number | null; response_fingerprint: string | null; recorded_at: Date | string }>(`SELECT * FROM external_results WHERE tenant_id = $1 AND attempt_id = $2`, [tenantId, attemptId]);
+        const row = res.rows[0];
+        return row ? { event_id: `ext:${attemptId}`, attempt_id: row.attempt_id, operation_id: row.operation_id, tenant_id: row.tenant_id, category: row.category, http_status: row.http_status === null ? null : Number(row.http_status), response_fingerprint: row.response_fingerprint, observed_at: toIso(row.recorded_at as Date | string) } : null;
+      },
+
+      listUnresolvedExternalResultConflicts: async (tenantId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT c.* FROM external_result_conflicts c
+           LEFT JOIN external_result_conflict_resolutions r ON r.tenant_id = c.tenant_id AND r.conflict_id = c.id
+           WHERE c.tenant_id = $1 AND r.id IS NULL ORDER BY c.detected_at ASC, c.id ASC`, [tenantId]
+        );
+        return res.rows.map((row) => ({ conflict_id: String(row.id), attempt_id: String(row.attempt_id), operation_id: String(row.operation_id), tenant_id: String(row.tenant_id), existing_category: row.existing_category, conflicting_category: row.conflicting_category, existing_http_status: row.existing_http_status === null ? null : Number(row.existing_http_status), conflicting_http_status: row.conflicting_http_status === null ? null : Number(row.conflicting_http_status), error_code: String(row.error_code), observed_at: toIso(row.detected_at as Date | string), resolved_at: null })) as unknown as Awaited<ReturnType<StoreTx["listUnresolvedExternalResultConflicts"]>>;
+      },
+
+      recordExternalResultConflictResolution: async ({ resolutionId, conflictId, tenantId, resolution, evidenceReference, resolvedBy }) => {
+        const conflict = await client.query(`SELECT id FROM external_result_conflicts WHERE tenant_id = $1 AND id = $2`, [tenantId, conflictId]);
+        if (!conflict.rows[0]) throw new PersistenceInvariantError("Conflict record not found for tenant");
+        const ins = await client.query<Record<string, unknown>>(
+          `INSERT INTO external_result_conflict_resolutions (id, tenant_id, conflict_id, resolution, evidence_reference, resolved_by)
+           VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (conflict_id) DO NOTHING RETURNING *`,
+          [resolutionId, tenantId, conflictId, resolution, evidenceReference, resolvedBy]
+        );
+        const row = ins.rows[0] ?? (await client.query<Record<string, unknown>>(`SELECT * FROM external_result_conflict_resolutions WHERE tenant_id = $1 AND conflict_id = $2`, [tenantId, conflictId])).rows[0];
+        return { inserted: Boolean(ins.rows[0]), record: { resolution_id: row.id, conflict_id: row.conflict_id, tenant_id: row.tenant_id, resolution: row.resolution, evidence_reference: row.evidence_reference, resolved_by: row.resolved_by, recorded_at: toIso(row.resolved_at as Date | string) } } as unknown as Awaited<ReturnType<StoreTx["recordExternalResultConflictResolution"]>>;
+      },
+      enqueueReconciliationJob: async ({ id, tenantId, conversationId, operationId, sourceAttemptId, sourceKey, maxAttempts = 5, deadlineMs = 24 * 60 * 60 * 1000 }) => {
+        if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || !Number.isFinite(deadlineMs) || deadlineMs <= 0) throw new PersistenceInvariantError("Invalid reconciliation retry budget");
+        const conv = await client.query(`SELECT id FROM conversations WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE`, [tenantId, conversationId]);
+        if (!conv.rows[0]) throw new PersistenceInvariantError("Conversation not found for tenant");
+        const op = await client.query(`SELECT id FROM operations WHERE tenant_id = $1 AND id = $2 AND conversation_id = $3 FOR KEY SHARE`, [tenantId, operationId, conversationId]);
+        if (!op.rows[0]) throw new PersistenceInvariantError("Operation not found for tenant/conversation");
+        if (sourceAttemptId) await client.query(`SELECT attempt_id FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2 AND operation_id = $3 FOR KEY SHARE`, [tenantId, sourceAttemptId, operationId]);
+        const source = await client.query<Record<string, unknown>>(`SELECT * FROM reconciliation_jobs WHERE tenant_id = $1 AND source_key = $2`, [tenantId, sourceKey]);
+        if (source.rows[0]) return { inserted: false, job: mapReconciliationJob(source.rows[0]) };
+        const active = await client.query<Record<string, unknown>>(
+          `SELECT * FROM reconciliation_jobs WHERE tenant_id = $1 AND operation_id = $2 AND status IN ('verification_pending','verifying','unknown') ORDER BY generation DESC LIMIT 1`, [tenantId, operationId]
+        );
+        if (active.rows[0]) return { inserted: false, job: mapReconciliationJob(active.rows[0]) };
+        const genRes = await client.query<{ generation: number | string }>(`SELECT COALESCE(MAX(generation),0) AS generation FROM reconciliation_jobs WHERE tenant_id = $1 AND operation_id = $2`, [tenantId, operationId]);
+        try {
+          const res = await client.query<Record<string, unknown>>(
+            `INSERT INTO reconciliation_jobs (id, tenant_id, conversation_id, operation_id, source_attempt_id, source_key, status, generation, attempts, read_attempts_started, max_attempts, next_run_at, deadline_at)
+             VALUES ($1,$2,$3,$4,$5,$6,'verification_pending',$7,0,0,$8,clock_timestamp(),clock_timestamp() + ($9 * INTERVAL '1 millisecond')) ON CONFLICT DO NOTHING RETURNING *`,
+            [id, tenantId, conversationId, operationId, sourceAttemptId, sourceKey, Number(genRes.rows[0].generation) + 1, maxAttempts, deadlineMs]
+          );
+          if (res.rows[0]) return { inserted: true, job: mapReconciliationJob(res.rows[0]) };
+          const existing = await client.query<Record<string, unknown>>(`SELECT * FROM reconciliation_jobs WHERE tenant_id = $1 AND (source_key = $2 OR (operation_id = $3 AND status IN ('verification_pending','verifying','unknown'))) ORDER BY generation DESC LIMIT 1`, [tenantId, sourceKey, operationId]);
+          if (existing.rows[0]) return { inserted: false, job: mapReconciliationJob(existing.rows[0]) };
+          throw new PersistenceInvariantError("Reconciliation job insert was skipped without a matching deduplication record");
+        } catch (err) {
+          throw err;
+        }
+      },
+
+      claimReconciliationLeaseOnly: async ({ tenantId, workerId, leaseDurationMs }) => {
+        if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) throw new PersistenceInvariantError("leaseDurationMs must be a positive finite number");
+        const candRes = await client.query<Record<string, unknown>>(
+          `SELECT *, (deadline_at <= clock_timestamp()) AS deadline_exceeded FROM reconciliation_jobs WHERE tenant_id = $1 AND
+           (((status IN ('verification_pending','unknown')) AND next_run_at <= clock_timestamp()) OR (status = 'verifying' AND lease_expires_at <= clock_timestamp()))
+           ORDER BY next_run_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`, [tenantId]
+        );
+        const cand = candRes.rows[0];
+        if (!cand) return { status: "idle" as const };
+        const deadlineExceeded = cand.deadline_exceeded === true;
+        if (Number(cand.read_attempts_started) >= Number(cand.max_attempts) || deadlineExceeded) {
+          const reasonCode = deadlineExceeded ? "RECONCILIATION_DEADLINE_EXCEEDED" : "RECONCILIATION_MAX_ATTEMPTS";
+          await client.query(`UPDATE reconciliation_jobs SET status = 'needs_review', last_error_code = $3, lease_owner = NULL, lease_expires_at = NULL, completed_at = clock_timestamp(), updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, cand.id, reasonCode]);
+          return { status: "budget_exhausted" as const, jobId: String(cand.id), generation: Number(cand.generation), operationId: String(cand.operation_id), conversationId: String(cand.conversation_id), reasonCode: reasonCode as ClaimReconciliationLeaseResult extends { status: "budget_exhausted"; reasonCode: infer R } ? R : never };
+        }
+        const upd = await client.query<Record<string, unknown>>(
+          `UPDATE reconciliation_jobs SET status = 'verifying', attempts = attempts + 1, lease_owner = $3, lease_token = lease_token + 1,
+           lease_expires_at = clock_timestamp() + ($4 * INTERVAL '1 millisecond'), updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, cand.id, workerId, leaseDurationMs]
+        );
+        return { status: "claimed" as const, job: mapReconciliationJob(upd.rows[0]) };
+      },
+
+      getReconciliationJob: async (tenantId, jobId) => {
+        const res = await client.query<Record<string, unknown>>(`SELECT * FROM reconciliation_jobs WHERE tenant_id = $1 AND id = $2`, [tenantId, jobId]);
+        return res.rows[0] ? mapReconciliationJob(res.rows[0]) : null;
+      },
+
+      getReconciliationJobForOperation: async (tenantId, operationId) => {
+        const res = await client.query<Record<string, unknown>>(`SELECT * FROM reconciliation_jobs WHERE tenant_id = $1 AND operation_id = $2 ORDER BY generation DESC LIMIT 1`, [tenantId, operationId]);
+        return res.rows[0] ? mapReconciliationJob(res.rows[0]) : null;
+      },
+
+      recordReadBackStart: async ({ tenantId, jobId, claim }) => {
+        const res = await client.query(
+          `UPDATE reconciliation_jobs SET read_attempts_started = read_attempts_started + 1, updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 AND status = 'verifying' AND lease_owner = $3 AND lease_token = $4 AND lease_expires_at > clock_timestamp() AND read_attempts_started < max_attempts AND deadline_at > clock_timestamp()`,
+          [tenantId, jobId, claim.workerId, claim.leaseToken]
+        );
+        return (res.rowCount ?? 0) === 1;
+      },
+
+      appendReadBackObservation: async (params) => {
+        await client.query(`SELECT id FROM operations WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE`, [params.tenantId, params.operationId]);
+        if (params.sourceAttemptId) await client.query(`SELECT attempt_id FROM operation_attempts WHERE tenant_id = $1 AND attempt_id = $2 AND operation_id = $3 FOR KEY SHARE`, [params.tenantId, params.sourceAttemptId, params.operationId]);
+        const job = await client.query<Record<string, unknown>>(`SELECT * FROM reconciliation_jobs WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE`, [params.tenantId, params.jobId]);
+        if (!job.rows[0] || job.rows[0].operation_id !== params.operationId || Number(job.rows[0].generation) !== params.jobGeneration) throw new PersistenceInvariantError("Read-back observation does not match reconciliation job generation/operation");
+        const ins = await client.query<Record<string, unknown>>(
+          `INSERT INTO read_back_observations (id, tenant_id, job_id, job_generation, operation_id, source_attempt_id, observation_key, requested_at, response_received_at, source_updated_at, source_version, http_status, transport_outcome, safe_error_code, response_fingerprint, capability_profile_version, evidence_classification, evidence_codes, encrypted_evidence_projection)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19)
+           ON CONFLICT (tenant_id, operation_id, observation_key) DO NOTHING RETURNING *`,
+          [params.id, params.tenantId, params.jobId, params.jobGeneration, params.operationId, params.sourceAttemptId, params.observationKey, params.requestedAt, params.responseReceivedAt, params.sourceUpdatedAt, params.sourceVersion, params.httpStatus, params.transportOutcome, params.safeErrorCode, params.responseFingerprint, params.capabilityProfileVersion, params.evidenceClassification, JSON.stringify(params.evidenceCodes), params.encryptedEvidenceProjection]
+        );
+        if (ins.rows[0]) return { result: "inserted" as const, record: mapReadBackObservation(ins.rows[0]) };
+        const existingRes = await client.query<Record<string, unknown>>(`SELECT * FROM read_back_observations WHERE tenant_id = $1 AND operation_id = $2 AND observation_key = $3`, [params.tenantId, params.operationId, params.observationKey]);
+        const existing = existingRes.rows[0];
+        if (!existing) throw new PersistenceInvariantError("Read-back observation conflict without existing record");
+        const same = existing.job_id === params.jobId && Number(existing.job_generation) === params.jobGeneration && existing.source_attempt_id === params.sourceAttemptId && toIso(existing.requested_at as Date | string) === params.requestedAt && toIso(existing.response_received_at as Date | string) === params.responseReceivedAt && toIsoOrNull(existing.source_updated_at as Date | string | null) === params.sourceUpdatedAt && existing.source_version === params.sourceVersion && (existing.http_status === null ? null : Number(existing.http_status)) === params.httpStatus && existing.transport_outcome === params.transportOutcome && existing.safe_error_code === params.safeErrorCode && existing.response_fingerprint === params.responseFingerprint && existing.capability_profile_version === params.capabilityProfileVersion && existing.evidence_classification === params.evidenceClassification && JSON.stringify(existing.evidence_codes) === JSON.stringify(params.evidenceCodes) && existing.encrypted_evidence_projection === params.encryptedEvidenceProjection;
+        return { result: same ? "duplicate_idempotent" as const : "conflict" as const, record: mapReadBackObservation(existing) };
+      },
+
+      listReadBackObservations: async (tenantId, operationId) => {
+        const res = await client.query<Record<string, unknown>>(`SELECT * FROM read_back_observations WHERE tenant_id = $1 AND operation_id = $2 ORDER BY requested_at ASC, id ASC`, [tenantId, operationId]);
+        return res.rows.map(mapReadBackObservation) as unknown as Awaited<ReturnType<StoreTx["listReadBackObservations"]>>;
+      },
+
+      applyReconciliationResult: async ({ tenantId, jobId, operationId, claim, jobStatus, observationId, nextRunAt, errorCode, operationUpdate }) => {
+        if (operationUpdate?.tmsVerified && operationUpdate.verificationStatus !== "verified") throw new PersistenceInvariantError("tms_verified=true requires verification_status='verified'");
+        const opRes = await client.query<Record<string, unknown>>(`SELECT * FROM operations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, operationId]);
+        const op = opRes.rows[0];
+        const jobRes = await client.query<Record<string, unknown>>(`SELECT * FROM reconciliation_jobs WHERE tenant_id = $1 AND id = $2 AND operation_id = $3 FOR UPDATE`, [tenantId, jobId, operationId]);
+        const job = jobRes.rows[0];
+        if (!op || !job || job.status !== "verifying" || job.lease_owner !== claim.workerId || Number(job.lease_token) !== claim.leaseToken || !job.lease_expires_at) return false;
+        if (operationUpdate && ((operationUpdate.expectedStatus !== undefined && op.status !== operationUpdate.expectedStatus) || (operationUpdate.expectedUpdatedAt !== undefined && toIso(op.updated_at as Date | string) !== operationUpdate.expectedUpdatedAt))) return false;
+        const terminal = ["verified", "not_applied", "preexisting_satisfied", "needs_review"].includes(jobStatus);
+        const jobUpdate = await client.query(
+          `UPDATE reconciliation_jobs SET status = $3, last_observation_id = $4, last_error_code = $5, lease_owner = NULL, lease_expires_at = NULL,
+           next_run_at = COALESCE($6::timestamptz, next_run_at), completed_at = CASE WHEN $7 THEN clock_timestamp() ELSE completed_at END, updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 AND status = 'verifying' AND lease_owner = $8 AND lease_token = $9 AND lease_expires_at > clock_timestamp()`, [tenantId, jobId, jobStatus, observationId, errorCode ?? null, nextRunAt ?? null, terminal, claim.workerId, claim.leaseToken]
+        );
+        if ((jobUpdate.rowCount ?? 0) !== 1) return false;
+        if (operationUpdate && !["succeeded", "failed", "skipped", "cancelled"].includes(String(op.status))) {
+          await client.query(
+            `UPDATE operations SET status = $3, verification_status = $4, tms_verified = $5,
+             verified_at = CASE WHEN $5 THEN clock_timestamp() ELSE verified_at END,
+             disposition = COALESCE($6, disposition), next_action_at = CASE WHEN $7 THEN $8::timestamptz ELSE next_action_at END, updated_at = clock_timestamp()
+             WHERE tenant_id = $1 AND id = $2`,
+            [tenantId, operationId, operationUpdate.status, operationUpdate.verificationStatus, operationUpdate.tmsVerified, operationUpdate.disposition ?? null, operationUpdate.nextActionAt !== undefined, operationUpdate.nextActionAt ?? null]
+          );
+        }
+        return true;
+      },
+      reserveReminderJob: async (job) => {
+        const conv = await client.query(`SELECT 1 FROM conversations WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE`, [job.tenant_id, job.conversation_id]);
+        if (!conv.rows[0]) throw new PersistenceInvariantError("Referenced conversation does not exist for tenant");
+        if (job.status !== "pending") throw new PersistenceInvariantError("Reserved reminder job must start with status 'pending'");
+        try {
+          const res = await client.query<Record<string, unknown>>(
+            `INSERT INTO reminder_jobs (id, tenant_id, conversation_id, job_key, status, max_attempts, run_at)
+             VALUES ($1,$2,$3,$4,'pending',$5,$6) RETURNING *`,
+            [job.id, job.tenant_id, job.conversation_id, job.job_key, job.max_attempts, job.run_at]
+          );
+          const row = res.rows[0];
+          return { ...row, outbox_event_id: null, attempts: Number(row.attempts), max_attempts: Number(row.max_attempts), lease_token: Number(row.lease_token), lease_expires_at: null, run_at: toIso(row.run_at as Date | string), created_at: toIso(row.created_at as Date | string), updated_at: toIso(row.updated_at as Date | string) } as unknown as Awaited<ReturnType<StoreTx["reserveReminderJob"]>>;
+        } catch (err) {
+          if (getPgErrorCode(err) === "23505") throw new PersistenceInvariantError("Duplicate reminder job_key or id");
+          throw err;
+        }
+      },
+
+      cancelReminderForConversation: async (tenantId, conversationId) => {
+        // Collect candidates without row locks, then mutate outbox (slot 5) before reminder (slot 7).
+        const rows = await client.query<Record<string, unknown>>(
+          `SELECT id, outbox_event_id FROM reminder_jobs WHERE tenant_id = $1 AND conversation_id = $2 AND status IN ('pending','in_flight','enqueued') ORDER BY id`, [tenantId, conversationId]
+        );
+        const ids = rows.rows.map((r) => String(r.id));
+        const outboxIds = rows.rows.map((r) => r.outbox_event_id).filter((v): v is string => typeof v === "string");
+        if (outboxIds.length) await client.query(`SELECT id FROM outbox_events WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR UPDATE`, [tenantId, outboxIds]);
+        if (ids.length) await client.query(`SELECT id FROM reminder_jobs WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR UPDATE`, [tenantId, ids]);
+        let cancelledOutboxIds: string[] = [];
+        if (outboxIds.length) {
+          const out = await client.query<{ id: string }>(`UPDATE outbox_events SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = ANY($2::text[]) AND status = 'pending' RETURNING id`, [tenantId, outboxIds]);
+          cancelledOutboxIds = out.rows.map((r) => r.id);
+        }
+        let cancelledReminderIds: string[] = [];
+        if (ids.length) {
+          const rem = await client.query<{ id: string }>(`UPDATE reminder_jobs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = ANY($2::text[]) AND status IN ('pending','in_flight','enqueued') RETURNING id`, [tenantId, ids]);
+          cancelledReminderIds = rem.rows.map((r) => r.id);
+        }
+        return { cancelledReminderIds, cancelledOutboxIds };
+      },
+
+      claimNextReminderJob: async ({ tenantId, workerId, leaseDurationMs }) => {
+        if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) throw new PersistenceInvariantError("leaseDurationMs must be a positive finite number");
+        for (;;) {
+          const candRes = await client.query<Record<string, unknown>>(
+            `SELECT * FROM reminder_jobs WHERE tenant_id = $1
+             AND ((status = 'pending' AND run_at <= clock_timestamp()) OR (status = 'in_flight' AND lease_expires_at <= clock_timestamp()))
+             ORDER BY run_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`, [tenantId]
+          );
+          const cand = candRes.rows[0];
+          if (!cand) return null;
+          if (Number(cand.attempts) >= Number(cand.max_attempts)) {
+            await client.query(`UPDATE reminder_jobs SET status = 'dead_letter', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, cand.id]);
+            continue;
+          }
+          const upd = await client.query<Record<string, unknown>>(
+            `UPDATE reminder_jobs SET status = 'in_flight', attempts = attempts + 1, lease_owner = $3, lease_token = lease_token + 1,
+             lease_expires_at = clock_timestamp() + ($4 * INTERVAL '1 millisecond'), updated_at = clock_timestamp()
+             WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, cand.id, workerId, leaseDurationMs]
+          );
+          const row = upd.rows[0];
+          return { ...row, outbox_event_id: row.outbox_event_id ?? null, attempts: Number(row.attempts), max_attempts: Number(row.max_attempts), lease_token: Number(row.lease_token), lease_expires_at: toIsoOrNull(row.lease_expires_at as Date | string | null), run_at: toIso(row.run_at as Date | string), created_at: toIso(row.created_at as Date | string), updated_at: toIso(row.updated_at as Date | string) } as unknown as Awaited<ReturnType<StoreTx["claimNextReminderJob"]>>;
+        }
+      },
+
+      completeReminderJob: async ({ tenantId, reminderId, claim, newStatus, errorCode }) => {
+        if (!["enqueued", "sent", "cancelled", "unknown", "failed", "dead_letter"].includes(newStatus)) return false;
+        const remRes = await client.query<Record<string, unknown>>(`SELECT * FROM reminder_jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, reminderId]);
+        const reminder = remRes.rows[0];
+        if (!reminder || reminder.status !== "in_flight" || reminder.lease_owner !== claim.workerId || Number(reminder.lease_token) !== claim.leaseToken) return false;
+        if (["enqueued", "sent"].includes(newStatus)) {
+          if (!reminder.outbox_event_id) return false;
+          const out = await client.query<Record<string, unknown>>(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2`, [tenantId, reminder.outbox_event_id]);
+          const evt = out.rows[0];
+          if (!evt || evt.conversation_id !== reminder.conversation_id || evt.kind !== "outbound_message" || (newStatus === "sent" && evt.status !== "sent")) return false;
+        }
+        const upd = await client.query(
+          `UPDATE reminder_jobs SET status = $5, last_error_code = $6, lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 AND status = 'in_flight' AND lease_owner = $3 AND lease_token = $4 AND lease_expires_at > clock_timestamp()`,
+          [tenantId, reminderId, claim.workerId, claim.leaseToken, newStatus, errorCode ?? null]
+        );
+        return (upd.rowCount ?? 0) === 1;
+      },
+
+      linkReminderToOutbox: async ({ tenantId, reminderId, outboxEventId }) => {
+        const reminderPeek = await client.query<Record<string, unknown>>(`SELECT * FROM reminder_jobs WHERE tenant_id = $1 AND id = $2`, [tenantId, reminderId]);
+        const peek = reminderPeek.rows[0];
+        if (!peek) throw new PersistenceInvariantError("Reminder not found for tenant");
+        await client.query(`SELECT id FROM conversations WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE`, [tenantId, peek.conversation_id]);
+        await client.query(`SELECT id FROM outbox_events WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE`, [tenantId, outboxEventId]);
+        const remRes = await client.query<Record<string, unknown>>(`SELECT * FROM reminder_jobs WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, reminderId]);
+        const reminder = remRes.rows[0];
+        if (reminder.outbox_event_id !== null && reminder.outbox_event_id !== outboxEventId) throw new PersistenceInvariantError("Reminder is already linked to a different outbox event");
+        if (["unknown", "failed", "dead_letter", "cancelled"].includes(String(reminder.status))) throw new PersistenceInvariantError(`Cannot link outbox event to reminder in status: ${String(reminder.status)}`);
+        const evtRes = await client.query<Record<string, unknown>>(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2`, [tenantId, outboxEventId]);
+        const evt = evtRes.rows[0];
+        if (!evt || evt.conversation_id !== reminder.conversation_id || evt.kind !== "outbound_message") throw new PersistenceInvariantError("Reminder must link to an outbound_message outbox event in the same tenant and conversation");
+        let upd;
+        try {
+          upd = await client.query<Record<string, unknown>>(
+            `UPDATE reminder_jobs SET outbox_event_id = $3, status = CASE WHEN status = 'in_flight' THEN status ELSE 'enqueued' END, updated_at = clock_timestamp()
+             WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, reminderId, outboxEventId]
+          );
+        } catch (err) {
+          if (getPgErrorCode(err) === "23505") throw new PersistenceInvariantError("Outbox event already linked to another reminder");
+          throw err;
+        }
+        const row = upd.rows[0];
+        return { ...row, outbox_event_id: row.outbox_event_id, attempts: Number(row.attempts), max_attempts: Number(row.max_attempts), lease_token: Number(row.lease_token), lease_expires_at: toIsoOrNull(row.lease_expires_at as Date | string | null), run_at: toIso(row.run_at as Date | string), created_at: toIso(row.created_at as Date | string), updated_at: toIso(row.updated_at as Date | string) } as unknown as Awaited<ReturnType<StoreTx["linkReminderToOutbox"]>>;
+      },
+
+      appendTimelineEvent: async ({ id, tenantId, conversationId, awb, eventType, payload }) => {
+        const conv = await client.query(`SELECT 1 FROM conversations WHERE tenant_id = $1 AND id = $2 FOR KEY SHARE`, [tenantId, conversationId]);
+        if (!conv.rows[0]) throw new PersistenceInvariantError("Referenced conversation does not exist for tenant");
+        const schema = TimelinePayloadSchemas[eventType];
+        const parsed = schema.safeParse(payload);
+        if (!parsed.success) throw new PersistenceInvariantError(`Invalid timeline payload for ${eventType}`);
+        try {
+          const res = await client.query<Record<string, unknown>>(
+            `INSERT INTO timeline_events (id, tenant_id, conversation_id, awb, event_type, payload)
+             VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING *`,
+            [id, tenantId, conversationId, awb, eventType, JSON.stringify(parsed.data)]
+          );
+          const row = res.rows[0];
+          return { ...row, payload: row.payload, created_at: toIso(row.created_at as Date | string) } as unknown as Awaited<ReturnType<StoreTx["appendTimelineEvent"]>>;
+        } catch (err) {
+          if (getPgErrorCode(err) === "23505") throw new PersistenceInvariantError(`Duplicate timeline_event id: ${id}`);
+          throw err;
+        }
+      },
+      claimOutboundMessageLeaseOnly: async ({ tenantId, workerId, leaseDurationMs }) => {
+        if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) throw new PersistenceInvariantError("leaseDurationMs must be a positive finite number");
+        const candRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM outbox_events WHERE tenant_id = $1 AND kind = 'outbound_message'
+           AND ((status = 'pending' AND next_run_at <= clock_timestamp()) OR (status = 'in_flight' AND lease_expires_at <= clock_timestamp()))
+           ORDER BY next_run_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`, [tenantId]
+        );
+        const cand = candRes.rows[0];
+        if (!cand) return { status: "idle" as const };
+        if (Number(cand.attempts) >= Number(cand.max_attempts)) {
+          await client.query(`UPDATE outbox_events SET status = 'dead_letter', last_error_code = 'MAX_ATTEMPTS_EXHAUSTED', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, cand.id]);
+          await client.query(`UPDATE messages SET delivery_status = CASE WHEN dispatch_authorized_at IS NOT NULL THEN 'unknown' ELSE 'failed' END, last_error_code = 'MAX_ATTEMPTS_EXHAUSTED', version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = $2 AND (delivery_status IS NULL OR delivery_status NOT IN ('accepted','delivered','read'))`, [tenantId, cand.message_id]);
+          return { status: "max_attempts_exhausted" as const, outboxId: String(cand.id), messageId: String(cand.message_id ?? ""), conversationId: String(cand.conversation_id) };
+        }
+        const upd = await client.query<Record<string, unknown>>(
+          `UPDATE outbox_events SET status = 'in_flight', lease_owner = $3, lease_token = lease_token + 1,
+           lease_expires_at = clock_timestamp() + ($4 * INTERVAL '1 millisecond'), attempts = attempts + 1, updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, cand.id, workerId, leaseDurationMs]
+        );
+        const row = upd.rows[0];
+        return { status: "claimed" as const, outbox: { ...row, lease_expires_at: toIsoOrNull(row.lease_expires_at as Date | string | null), next_run_at: toIso(row.next_run_at as Date | string), created_at: toIso(row.created_at as Date | string), updated_at: toIso(row.updated_at as Date | string), attempts: Number(row.attempts), max_attempts: Number(row.max_attempts), lease_token: Number(row.lease_token) } } as unknown as Awaited<ReturnType<StoreTx["claimOutboundMessageLeaseOnly"]>>;
+      },
+      authorizeOutboundAttemptAtomic: async ({ tenantId, conversationId, messageId, outboxId, attemptId, claim, payloadHash, expectedMessageVersion, providerName, providerAccountId, requireAccountBinding, providerSupportsIdempotency, idempotencyKey, idempotencyRetentionExpiresAt }) => {
+        // Read immutable message routing first; then acquire Rev 4 locks in order:
+        // provider binding (1) -> conversation (2) -> outbox (5) -> message (6).
+        const peek = await client.query<Record<string, unknown>>(`SELECT provider_name, provider_account_id FROM messages WHERE tenant_id = $1 AND id = $2 AND conversation_id = $3`, [tenantId, messageId, conversationId]);
+        const peekRow = peek.rows[0];
+        if (!peekRow) return { authorized: false as const, reason: "MESSAGE_NOT_FOUND" };
+        const accountId = (peekRow.provider_account_id as string | null) ?? null;
+        const resolvedProvider = (peekRow.provider_name as string | null) ?? providerName ?? "default";
+        if (requireAccountBinding && accountId === null) return { authorized: false as const, reason: "MISSING_PROVIDER_ACCOUNT_ID" };
+        if (providerAccountId !== undefined && providerAccountId !== null) {
+          if (!PROVIDER_ACCOUNT_ID_RE.test(providerAccountId)) return { authorized: false as const, reason: "INVALID_PROVIDER_ACCOUNT_ID" };
+          if (accountId === null) return { authorized: false as const, reason: "MESSAGE_MISSING_PROVIDER_ACCOUNT" };
+          if (accountId !== providerAccountId) return { authorized: false as const, reason: "PROVIDER_ACCOUNT_MISMATCH" };
+        }
+        if (accountId !== null) {
+          if (!PROVIDER_ACCOUNT_ID_RE.test(accountId)) return { authorized: false as const, reason: "INVALID_PROVIDER_ACCOUNT_ID" };
+          if (!PROVIDER_NAME_RE.test(resolvedProvider)) return { authorized: false as const, reason: "INVALID_PROVIDER_NAME" };
+          if (!peekRow.provider_name && !providerName) return { authorized: false as const, reason: "INVALID_PROVIDER_NAME" };
+          const binding = await client.query(`SELECT id FROM provider_account_bindings WHERE tenant_id = $1 AND provider_name = $2 AND provider_account_id = $3 AND active = TRUE FOR UPDATE`, [tenantId, resolvedProvider, accountId]);
+          if (!binding.rows[0]) {
+            const exists = await client.query(`SELECT active FROM provider_account_bindings WHERE tenant_id = $1 AND provider_name = $2 AND provider_account_id = $3`, [tenantId, resolvedProvider, accountId]);
+            return { authorized: false as const, reason: exists.rows[0] ? "PROVIDER_ACCOUNT_DISABLED" : "PROVIDER_ACCOUNT_NOT_FOUND" };
+          }
+        }
+        const convRes = await client.query<ConversationRow>(`SELECT * FROM conversations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, conversationId]);
+        const conv = convRes.rows[0];
+        if (!conv) return { authorized: false as const, reason: "CONVERSATION_NOT_FOUND" };
+        const outRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2 AND conversation_id = $3 AND kind = 'outbound_message' AND message_id = $4 AND status = 'in_flight' AND lease_owner = $5 AND lease_token = $6 AND lease_expires_at > clock_timestamp() FOR UPDATE`,
+          [tenantId, outboxId, conversationId, messageId, claim.workerId, claim.leaseToken]
+        );
+        if (!outRes.rows[0]) return { authorized: false as const, reason: "STALE_OR_INVALID_LEASE" };
+        const msgRes = await client.query<MessageRow>(`SELECT * FROM messages WHERE tenant_id = $1 AND id = $2 AND conversation_id = $3 AND direction = 'outbound' FOR UPDATE`, [tenantId, messageId, conversationId]);
+        const msg = msgRes.rows[0];
+        if (!msg) return { authorized: false as const, reason: "MESSAGE_NOT_FOUND" };
+        if (expectedMessageVersion !== undefined && msg.version !== expectedMessageVersion) return { authorized: false as const, reason: "MESSAGE_VERSION_CONFLICT" };
+        if (["OPTED_OUT", "HUMAN_TAKEOVER", "RESOLVED", "CLOSED", "FAILED"].includes(conv.state) || conv.ai_paused || msg.suppressed_by_control) return { authorized: false as const, reason: "SUPPRESSED_BY_CONTROL" };
+        if (["accepted", "delivered", "read", "cancelled", "failed"].includes(String(msg.delivery_status))) return { authorized: false as const, reason: "MESSAGE_NOT_DISPATCHABLE" };
+        if (msg.provider_name && providerName && providerName !== msg.provider_name) return { authorized: false as const, reason: "PROVIDER_MISMATCH" };
+        const priorRes = await client.query<Record<string, unknown>>(`SELECT * FROM outbound_provider_attempts WHERE tenant_id = $1 AND message_id = $2 ORDER BY attempt_number ASC FOR UPDATE`, [tenantId, messageId]);
+        const priorAttempts = priorRes.rows;
+        if (priorAttempts.some((prior) => prior.result_category === "started_authorized")) return { authorized: false as const, reason: "UNRESOLVED_ATTEMPT_EXISTS" };
+        if (priorAttempts.some((prior) => prior.result_category === "accepted")) return { authorized: false as const, reason: "ALREADY_ACCEPTED" };
+        const last = priorAttempts[priorAttempts.length - 1];
+        let persistedSupports = providerSupportsIdempotency ?? null;
+        let persistedKey = idempotencyKey ?? null;
+        let persistedRetention = idempotencyRetentionExpiresAt ?? null;
+        if (last) {
+          if (last.provider_name !== resolvedProvider) return { authorized: false as const, reason: "PROVIDER_MISMATCH" };
+          if (last.payload_hash !== payloadHash) return { authorized: false as const, reason: "PAYLOAD_HASH_MISMATCH" };
+          if (last.result_category !== "retryable_no_mutation") {
+            if (last.provider_supports_idempotency !== true || providerSupportsIdempotency === false) return { authorized: false as const, reason: "PROVIDER_IDEMPOTENCY_UNSUPPORTED" };
+            if (!last.idempotency_key || !idempotencyKey || last.idempotency_key !== idempotencyKey) return { authorized: false as const, reason: "IDEMPOTENCY_KEY_MISMATCH" };
+            const valid = await client.query(`SELECT 1 WHERE $1::timestamptz > clock_timestamp()`, [last.idempotency_retention_expires_at]);
+            if (!last.idempotency_retention_expires_at || !valid.rows[0]) return { authorized: false as const, reason: "IDEMPOTENCY_RETENTION_EXPIRED" };
+            persistedSupports = true; persistedKey = String(last.idempotency_key); persistedRetention = toIso(last.idempotency_retention_expires_at as Date | string);
+          }
+        }
+        const attemptNumber = Number(last?.attempt_number ?? 0) + 1;
+        const ins = await client.query<Record<string, unknown>>(
+          `INSERT INTO outbound_provider_attempts (attempt_id, tenant_id, conversation_id, message_id, outbox_id, attempt_number, lease_owner, lease_token, payload_hash, dispatch_authorized_at, result_category, provider_name, provider_account_id, provider_supports_idempotency, idempotency_key, idempotency_retention_expires_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),'started_authorized',$10,$11,$12,$13,$14) RETURNING *`,
+          [attemptId, tenantId, conversationId, messageId, outboxId, attemptNumber, claim.workerId, claim.leaseToken, payloadHash, resolvedProvider, accountId, persistedSupports, persistedKey, persistedRetention]
+        );
+        const updated = await client.query<MessageRow>(
+          `UPDATE messages SET provider_name = COALESCE(provider_name,$3), dispatch_authorized_at = COALESCE(dispatch_authorized_at,clock_timestamp()), delivery_status = 'in_flight', version = COALESCE(version,1) + 1
+           WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, messageId, resolvedProvider]
+        );
+        return { authorized: true as const, attempt: mapOutboundAttempt(ins.rows[0]), message: mapMessage(updated.rows[0]) };
+      },
+      recordOutboundAttemptResult: async ({ tenantId, attemptId, messageId, outboxId, claim, resultCategory, providerName, providerMessageId, errorCode, responseReceivedAt, retryAfterMs }) => {
+        const attemptRes = await client.query<Record<string, unknown>>(`SELECT * FROM outbound_provider_attempts WHERE tenant_id = $1 AND attempt_id = $2 AND message_id = $3 AND outbox_id = $4`, [tenantId, attemptId, messageId, outboxId]);
+        const attempt = attemptRes.rows[0];
+        if (!attempt) throw new PersistenceInvariantError("Outbound attempt not found for tenant/message/outbox");
+        if (attempt.result_category !== "started_authorized") return { applied: false, attempt: mapOutboundAttempt(attempt), correlatedReceiptIds: [] };
+        const outRes = await client.query<Record<string, unknown>>(`SELECT *, (lease_expires_at > clock_timestamp()) AS lease_valid FROM outbox_events WHERE tenant_id = $1 AND id = $2 AND message_id = $3 AND kind = 'outbound_message' FOR UPDATE`, [tenantId, outboxId, messageId]);
+        const evt = outRes.rows[0];
+        const msgRes = await client.query<MessageRow>(`SELECT * FROM messages WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, messageId]);
+        const msg = msgRes.rows[0];
+        if (!evt || !msg) throw new PersistenceInvariantError("Message or outbox not found for tenant");
+        const pName = providerName ?? String(attempt.provider_name);
+        if (pName !== attempt.provider_name || (msg.provider_name && msg.provider_name !== pName)) throw new PersistenceInvariantError("Provider identity mismatch for outbound attempt result");
+        const pAcct = (attempt.provider_account_id as string | null) ?? null;
+        if ((msg.provider_account_id ?? null) !== pAcct || (pAcct !== null && !PROVIDER_ACCOUNT_ID_RE.test(pAcct))) throw new PersistenceInvariantError("Provider account identity mismatch for outbound attempt result");
+        const resultRes = await client.query<Record<string, unknown>>(
+          `UPDATE outbound_provider_attempts SET result_category = $3, provider_message_id = $4, safe_error_code = $5, response_received_at = $6
+           WHERE tenant_id = $1 AND attempt_id = $2 AND result_category = 'started_authorized' RETURNING *`,
+          [tenantId, attemptId, resultCategory, providerMessageId ?? null, errorCode ?? null, responseReceivedAt]
+        );
+        const persistedAttempt = resultRes.rows[0] ?? (await client.query<Record<string, unknown>>(`SELECT * FROM outbound_provider_attempts WHERE tenant_id = $1 AND attempt_id = $2`, [tenantId, attemptId])).rows[0];
+        if (!resultRes.rows[0]) return { applied: false, attempt: mapOutboundAttempt(persistedAttempt), correlatedReceiptIds: [] };
+        const leaseValid = evt.status === "in_flight" && evt.lease_owner === claim.workerId && Number(evt.lease_token) === claim.leaseToken && evt.lease_valid === true;
+        if (!leaseValid) return { applied: false, attempt: mapOutboundAttempt(persistedAttempt), correlatedReceiptIds: [] };
+        const correlatedReceiptIds: string[] = [];
+        if (resultCategory === "accepted" && providerMessageId) {
+          try {
+            const update = await client.query<MessageRow>(
+              `UPDATE messages SET provider_name = $3, provider_message_id = $4,
+               delivery_status = CASE WHEN delivery_status IN ('delivered','read','failed') THEN delivery_status ELSE 'accepted' END,
+               accepted_at = COALESCE(accepted_at,$5::timestamptz), version = COALESCE(version,1) + 1
+               WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, messageId, pName, providerMessageId, responseReceivedAt]
+            );
+            const receipts = await client.query<DeliveryReceiptRow>(
+              `SELECT * FROM delivery_receipts WHERE tenant_id = $1 AND provider_name = $2 AND provider_account_id IS NOT DISTINCT FROM $3 AND provider_message_id = $4 AND correlation_state = 'unmatched' ORDER BY received_at ASC FOR UPDATE`, [tenantId, pName, pAcct, providerMessageId]
+            );
+            let currentStatus = update.rows[0].delivery_status ?? "accepted";
+            for (const receipt of receipts.rows) {
+              const transition = evaluateReceiptTransition(currentStatus, receipt.status, receipt.failed_semantics);
+              if (transition === "advance") {
+                currentStatus = receipt.status;
+                await client.query(`UPDATE messages SET delivery_status = $3, accepted_at = CASE WHEN $3 = 'accepted' THEN COALESCE(accepted_at,$4::timestamptz,clock_timestamp()) ELSE accepted_at END, delivered_at = CASE WHEN $3 = 'delivered' THEN COALESCE($4::timestamptz,clock_timestamp()) ELSE delivered_at END, read_at = CASE WHEN $3 = 'read' THEN COALESCE($4::timestamptz,clock_timestamp()) ELSE read_at END, last_error_code = CASE WHEN $3 = 'failed' THEN $5 ELSE last_error_code END, version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = $2`, [tenantId, messageId, receipt.status, receipt.occurred_at, receipt.safe_error_code]);
+                await client.query(`UPDATE delivery_receipts SET message_id = $3, correlation_state = 'matched' WHERE tenant_id = $1 AND id = $2`, [tenantId, receipt.id, messageId]);
+              } else if (transition === "conflict") {
+                await client.query(`UPDATE delivery_receipts SET message_id = $3, correlation_state = 'conflict' WHERE tenant_id = $1 AND id = $2`, [tenantId, receipt.id, messageId]);
+                await client.query(`INSERT INTO delivery_receipt_conflicts (id, tenant_id, provider_name, provider_account_id, provider_receipt_id, original_fingerprint, conflicting_fingerprint) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, [`${receipt.id}:state_conflict:${attemptId}`, tenantId, pName, pAcct, receipt.provider_receipt_id, currentStatus, receipt.status]);
+              } else {
+                await client.query(`UPDATE delivery_receipts SET message_id = $3, correlation_state = 'matched' WHERE tenant_id = $1 AND id = $2`, [tenantId, receipt.id, messageId]);
+              }
+              correlatedReceiptIds.push(receipt.id);
+            }
+            await client.query(`UPDATE outbox_events SET status = 'sent', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, outboxId]);
+          } catch (err) {
+            if (getPgErrorCode(err) === "23505") throw new PersistenceInvariantError("Duplicate provider message identity");
+            throw err;
+          }
+        } else if (resultCategory === "retryable_no_mutation") {
+          await client.query(`UPDATE messages SET delivery_status = 'retry_pending', last_error_code = $3, version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = $2`, [tenantId, messageId, errorCode ?? null]);
+          await client.query(`UPDATE outbox_events SET status = 'pending', next_run_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond'), lease_owner = NULL, lease_expires_at = NULL, last_error_code = $4, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, outboxId, retryAfterMs ?? 60_000, errorCode ?? null]);
+        } else if (resultCategory === "failed_permanent") {
+          await client.query(`UPDATE messages SET delivery_status = 'failed', last_error_code = $3, version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = $2`, [tenantId, messageId, errorCode ?? null]);
+          await client.query(`UPDATE outbox_events SET status = 'failed', lease_owner = NULL, lease_expires_at = NULL, last_error_code = $3, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, outboxId, errorCode ?? null]);
+        } else {
+          await client.query(`UPDATE messages SET delivery_status = 'unknown', last_error_code = $3, version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = $2`, [tenantId, messageId, errorCode ?? null]);
+          await client.query(`UPDATE outbox_events SET status = 'unknown', lease_owner = NULL, lease_expires_at = NULL, last_error_code = $3, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, outboxId, errorCode ?? null]);
+        }
+        return { applied: true, attempt: mapOutboundAttempt(persistedAttempt), correlatedReceiptIds };
+      },
+      markOutboundAttemptUncertainOnRecovery: async ({ tenantId, attemptId, messageId, outboxId, claim, errorCode }) => {
+        const attRes = await client.query<Record<string, unknown>>(`SELECT * FROM outbound_provider_attempts WHERE tenant_id = $1 AND attempt_id = $2 AND message_id = $3 AND outbox_id = $4`, [tenantId, attemptId, messageId, outboxId]);
+        const attempt = attRes.rows[0];
+        if (!attempt) throw new PersistenceInvariantError("Outbound attempt not found for recovery");
+        if (attempt.result_category === "unknown") return { transitioned: false, alreadyUnknown: true, attempt: mapOutboundAttempt(attempt) };
+        if (attempt.result_category !== "started_authorized") return { transitioned: false, alreadyUnknown: false, attempt: mapOutboundAttempt(attempt) };
+        const out = await client.query<Record<string, unknown>>(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2 AND message_id = $3 AND kind = 'outbound_message' AND status = 'in_flight' AND lease_owner = $4 AND lease_token = $5 AND lease_expires_at > clock_timestamp() FOR UPDATE`, [tenantId, outboxId, messageId, claim.workerId, claim.leaseToken]);
+        if (!out.rows[0]) return { transitioned: false, alreadyUnknown: false, attempt: mapOutboundAttempt(attempt) };
+        const msgRes = await client.query<MessageRow>(`SELECT * FROM messages WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, messageId]);
+        if (!msgRes.rows[0]) throw new PersistenceInvariantError("Message or outbox not found for tenant");
+        const upd = await client.query<Record<string, unknown>>(`UPDATE outbound_provider_attempts SET result_category = 'unknown', reconciled_at = clock_timestamp(), safe_error_code = $3 WHERE tenant_id = $1 AND attempt_id = $2 AND result_category = 'started_authorized' RETURNING *`, [tenantId, attemptId, errorCode ?? "CRASH_RECOVERY_UNCERTAIN"]);
+        if (!upd.rows[0]) return { transitioned: false, alreadyUnknown: false, attempt: mapOutboundAttempt(attempt) };
+        await client.query(`UPDATE messages SET delivery_status = 'unknown', last_error_code = $3, version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = $2`, [tenantId, messageId, errorCode ?? "CRASH_RECOVERY_UNCERTAIN"]);
+        await client.query(`UPDATE outbox_events SET status = 'unknown', lease_owner = NULL, lease_expires_at = NULL, last_error_code = $3, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, outboxId, errorCode ?? "CRASH_RECOVERY_UNCERTAIN"]);
+        return { transitioned: true, alreadyUnknown: false, attempt: mapOutboundAttempt(upd.rows[0]) };
+      },
+      listOutboundAttempts: async (tenantId, messageId) => {
+        const res = await client.query<Record<string, unknown>>(`SELECT * FROM outbound_provider_attempts WHERE tenant_id = $1 AND message_id = $2 ORDER BY attempt_number ASC`, [tenantId, messageId]);
+        return res.rows.map(mapOutboundAttempt) as unknown as Awaited<ReturnType<StoreTx["listOutboundAttempts"]>>;
+      },
+      correlateAcceptedOutboundAttempt: async ({ tenantId, attemptId, messageId, outboxId, providerName, providerAccountId }) => {
+        const attRes = await client.query<Record<string, unknown>>(`SELECT * FROM outbound_provider_attempts WHERE tenant_id = $1 AND attempt_id = $2 AND message_id = $3 AND outbox_id = $4`, [tenantId, attemptId, messageId, outboxId]);
+        const attempt = attRes.rows[0];
+        if (!attempt) throw new PersistenceInvariantError("Outbound attempt not found for correlation");
+        if (attempt.result_category !== "accepted" || !attempt.provider_message_id) throw new PersistenceInvariantError("Attempt must be accepted with provider_message_id");
+        const outRes = await client.query<Record<string, unknown>>(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2 AND message_id = $3 AND kind = 'outbound_message' FOR UPDATE`, [tenantId, outboxId, messageId]);
+        const evt = outRes.rows[0];
+        const msgRes = await client.query<MessageRow>(`SELECT * FROM messages WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, messageId]);
+        const msg = msgRes.rows[0];
+        if (!evt || !msg) throw new PersistenceInvariantError("Message or outbox not found for tenant");
+        const pName = providerName ?? String(attempt.provider_name);
+        const pAcct = providerAccountId !== undefined ? providerAccountId : (attempt.provider_account_id as string | null) ?? null;
+        if (pAcct !== null && !PROVIDER_ACCOUNT_ID_RE.test(pAcct)) throw new PersistenceInvariantError("Invalid provider account identity for outbound attempt correlation");
+        if (pName !== attempt.provider_name || (msg.provider_name && msg.provider_name !== pName)) throw new PersistenceInvariantError("Provider identity mismatch for outbound attempt correlation");
+        if ((attempt.provider_account_id ?? null) !== pAcct || (msg.provider_account_id ?? null) !== pAcct) throw new PersistenceInvariantError("Provider account identity mismatch for outbound attempt correlation");
+        if (msg.provider_message_id !== null && msg.provider_message_id !== attempt.provider_message_id) throw new PersistenceInvariantError("Message already correlated to a different provider_message_id");
+        try {
+          const updated = await client.query<MessageRow>(
+            `UPDATE messages SET provider_name = $3, provider_message_id = $4,
+             delivery_status = CASE WHEN delivery_status IN ('delivered','read','failed') THEN delivery_status ELSE 'accepted' END,
+             accepted_at = COALESCE(accepted_at,$5::timestamptz,clock_timestamp()), version = COALESCE(version,1) + 1
+             WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, messageId, pName, attempt.provider_message_id, attempt.response_received_at]
+          );
+          if (evt.status !== "sent") await client.query(`UPDATE outbox_events SET status = 'sent', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = $2`, [tenantId, outboxId]);
+          const receiptRes = await client.query<DeliveryReceiptRow>(
+            `SELECT * FROM delivery_receipts WHERE tenant_id = $1 AND provider_name = $2 AND provider_account_id IS NOT DISTINCT FROM $3 AND provider_message_id = $4 AND correlation_state = 'unmatched' ORDER BY received_at ASC FOR UPDATE`, [tenantId, pName, pAcct, attempt.provider_message_id]
+          );
+          const correlatedReceiptIds: string[] = [];
+          let currentStatus = updated.rows[0].delivery_status ?? "accepted";
+          for (const receipt of receiptRes.rows) {
+            const transition = evaluateReceiptTransition(currentStatus, receipt.status, receipt.failed_semantics);
+            if (transition === "advance") {
+              currentStatus = receipt.status;
+              await client.query(`UPDATE messages SET delivery_status = $3, accepted_at = CASE WHEN $3 = 'accepted' THEN COALESCE(accepted_at,$4::timestamptz,clock_timestamp()) ELSE accepted_at END, delivered_at = CASE WHEN $3 = 'delivered' THEN COALESCE($4::timestamptz,clock_timestamp()) ELSE delivered_at END, read_at = CASE WHEN $3 = 'read' THEN COALESCE($4::timestamptz,clock_timestamp()) ELSE read_at END, last_error_code = CASE WHEN $3 = 'failed' THEN $5 ELSE last_error_code END, version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = $2`, [tenantId, messageId, receipt.status, receipt.occurred_at, receipt.safe_error_code]);
+              await client.query(`UPDATE delivery_receipts SET message_id = $3, correlation_state = 'matched' WHERE tenant_id = $1 AND id = $2`, [tenantId, receipt.id, messageId]);
+            } else if (transition === "conflict") {
+              await client.query(`UPDATE delivery_receipts SET message_id = $3, correlation_state = 'conflict' WHERE tenant_id = $1 AND id = $2`, [tenantId, receipt.id, messageId]);
+              await client.query(`INSERT INTO delivery_receipt_conflicts (id, tenant_id, provider_name, provider_account_id, provider_receipt_id, original_fingerprint, conflicting_fingerprint) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, [`${receipt.id}:state_conflict:${attemptId}`, tenantId, pName, pAcct, receipt.provider_receipt_id, currentStatus, receipt.status]);
+            } else await client.query(`UPDATE delivery_receipts SET message_id = $3, correlation_state = 'matched' WHERE tenant_id = $1 AND id = $2`, [tenantId, receipt.id, messageId]);
+            correlatedReceiptIds.push(receipt.id);
+          }
+          const finalMessage = await client.query<MessageRow>(`SELECT * FROM messages WHERE tenant_id = $1 AND id = $2`, [tenantId, messageId]);
+          return { correlated: true, correlatedReceiptIds, message: mapMessage(finalMessage.rows[0]) };
+        } catch (err) {
+          if (getPgErrorCode(err) === "23505") throw new PersistenceInvariantError("Duplicate provider message identity");
+          throw err;
+        }
+      },
+      cancelEligibleRemindersOnInboundReply: async ({ tenantId, conversationId }) => {
+        const conv = await client.query(`SELECT 1 FROM conversations WHERE tenant_id = $1 AND id = $2`, [tenantId, conversationId]);
+        if (!conv.rows[0]) throw new PersistenceInvariantError("Referenced conversation does not exist for tenant");
+        const rems = await client.query<Record<string, unknown>>(`SELECT * FROM reminder_jobs WHERE tenant_id = $1 AND conversation_id = $2 AND status NOT IN ('cancelled','sent') ORDER BY id`, [tenantId, conversationId]);
+        const candidateOutboxIds = rems.rows.map((r) => r.outbox_event_id).filter((v): v is string => typeof v === "string");
+        if (candidateOutboxIds.length) await client.query(`SELECT id FROM outbox_events WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR UPDATE`, [tenantId, candidateOutboxIds]);
+        const candidateMessageIds = candidateOutboxIds.length ? await client.query<{ message_id: string }>(`SELECT message_id FROM outbox_events WHERE tenant_id = $1 AND id = ANY($2::text[]) AND message_id IS NOT NULL`, [tenantId, candidateOutboxIds]) : { rows: [] as { message_id: string }[] };
+        const messageIds = candidateMessageIds.rows.map((r) => r.message_id);
+        if (messageIds.length) await client.query(`SELECT id FROM messages WHERE tenant_id = $1 AND id = ANY($2::text[]) ORDER BY id FOR UPDATE`, [tenantId, messageIds]);
+        if (rems.rows.length) await client.query(`SELECT id FROM reminder_jobs WHERE tenant_id = $1 AND conversation_id = $2 AND status NOT IN ('cancelled','sent') ORDER BY id FOR UPDATE`, [tenantId, conversationId]);
+        const cancelledReminderIds: string[] = []; const cancelledOutboxIds: string[] = []; const alreadyAuthorizedMessageIds: string[] = [];
+        const cancelOutboxIds: string[] = []; const cancelMessageIds: string[] = []; const suppressMessageIds: string[] = [];
+        for (const rem of rems.rows) {
+          if (!rem.outbox_event_id) { cancelledReminderIds.push(String(rem.id)); continue; }
+          const out = await client.query<Record<string, unknown>>(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2`, [tenantId, rem.outbox_event_id]);
+          const evt = out.rows[0];
+          const msgRes = evt?.message_id ? await client.query<Record<string, unknown>>(`SELECT * FROM messages WHERE tenant_id = $1 AND id = $2`, [tenantId, evt.message_id]) : { rows: [] as Record<string, unknown>[] };
+          const msg = msgRes.rows[0];
+          if (msg?.dispatch_authorized_at) { suppressMessageIds.push(String(msg.id)); alreadyAuthorizedMessageIds.push(String(msg.id)); continue; }
+          cancelledReminderIds.push(String(rem.id));
+          if (evt && evt.status !== "cancelled" && evt.status !== "sent") cancelOutboxIds.push(String(evt.id));
+          if (msg) cancelMessageIds.push(String(msg.id));
+        }
+        // Rev 4 mutation order: outbox (5) -> message (6) -> reminder (7).
+        if (cancelOutboxIds.length) {
+          const out = await client.query<{ id: string }>(`UPDATE outbox_events SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = ANY($2::text[]) AND status NOT IN ('cancelled','sent') RETURNING id`, [tenantId, cancelOutboxIds]);
+          cancelledOutboxIds.push(...out.rows.map((r) => r.id));
+        }
+        const allMessageIds = [...new Set([...cancelMessageIds, ...suppressMessageIds])];
+        if (allMessageIds.length) await client.query(`UPDATE messages SET suppressed_by_control = TRUE, delivery_status = CASE WHEN id = ANY($3::text[]) THEN 'cancelled' ELSE delivery_status END, version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = ANY($2::text[])`, [tenantId, allMessageIds, cancelMessageIds]);
+        if (cancelledReminderIds.length) await client.query(`UPDATE reminder_jobs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = ANY($2::text[])`, [tenantId, cancelledReminderIds]);
+        return { cancelledReminderIds, cancelledOutboxIds, alreadyAuthorizedMessageIds };
+      },
+      applyControlWithdrawalToOutbound: async ({ tenantId, conversationId }) => {
+        const conv = await client.query(`SELECT 1 FROM conversations WHERE tenant_id = $1 AND id = $2`, [tenantId, conversationId]);
+        if (!conv.rows[0]) throw new PersistenceInvariantError("Referenced conversation does not exist for tenant");
+        await client.query(`SELECT id FROM outbox_events WHERE tenant_id = $1 AND conversation_id = $2 AND kind = 'outbound_message' ORDER BY id FOR UPDATE`, [tenantId, conversationId]);
+        await client.query(`SELECT id FROM messages WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'outbound' ORDER BY id FOR UPDATE`, [tenantId, conversationId]);
+        await client.query(`SELECT id FROM reminder_jobs WHERE tenant_id = $1 AND conversation_id = $2 AND status IN ('pending','in_flight','enqueued') ORDER BY id FOR UPDATE`, [tenantId, conversationId]);
+        const messages = await client.query<Record<string, unknown>>(`SELECT * FROM messages WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'outbound' ORDER BY id`, [tenantId, conversationId]);
+        const reminders = await client.query<Record<string, unknown>>(`SELECT * FROM reminder_jobs WHERE tenant_id = $1 AND conversation_id = $2 AND status IN ('pending','in_flight','enqueued') ORDER BY id`, [tenantId, conversationId]);
+        const outboxByMessage = new Map<string, Record<string, unknown>>();
+        for (const msg of messages.rows) {
+          const out = await client.query<Record<string, unknown>>(`SELECT * FROM outbox_events WHERE tenant_id = $1 AND kind = 'outbound_message' AND message_id = $2`, [tenantId, msg.id]);
+          if (out.rows[0]) outboxByMessage.set(String(msg.id), out.rows[0]);
+        }
+        const cancelledMessageIds: string[] = []; const cancelledOutboxIds: string[] = []; const cancelledReminderIds: string[] = []; const suppressedInFlightMessageIds: string[] = [];
+        const unsentMessageIds: string[] = []; const dispatchedMessageIds: string[] = []; const unsentOutboxIds: string[] = [];
+        for (const msg of messages.rows) {
+          if (["accepted", "delivered", "read", "cancelled", "failed"].includes(String(msg.delivery_status))) continue;
+          if (msg.dispatch_authorized_at) { dispatchedMessageIds.push(String(msg.id)); suppressedInFlightMessageIds.push(String(msg.id)); }
+          else {
+            unsentMessageIds.push(String(msg.id)); cancelledMessageIds.push(String(msg.id));
+            const ob = outboxByMessage.get(String(msg.id));
+            if (ob && ob.status !== "cancelled") unsentOutboxIds.push(String(ob.id));
+          }
+        }
+        for (const rem of reminders.rows) {
+          const linkedMsg = rem.outbox_event_id ? messages.rows.find((m) => outboxByMessage.get(String(m.id))?.id === rem.outbox_event_id) : undefined;
+          if (!linkedMsg?.dispatch_authorized_at) cancelledReminderIds.push(String(rem.id));
+        }
+        // Rev 4 mutation order: outbox (5) -> message (6) -> reminder (7).
+        if (unsentOutboxIds.length) {
+          const out = await client.query<{ id: string }>(`UPDATE outbox_events SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = ANY($2::text[]) AND status <> 'cancelled' RETURNING id`, [tenantId, unsentOutboxIds]);
+          cancelledOutboxIds.push(...out.rows.map((r) => r.id));
+        }
+        const allMessageIds = [...unsentMessageIds, ...dispatchedMessageIds];
+        if (allMessageIds.length) await client.query(`UPDATE messages SET suppressed_by_control = TRUE, delivery_status = CASE WHEN id = ANY($3::text[]) THEN 'cancelled' ELSE delivery_status END, version = COALESCE(version,1) + 1 WHERE tenant_id = $1 AND id = ANY($2::text[])`, [tenantId, allMessageIds, unsentMessageIds]);
+        if (cancelledReminderIds.length) await client.query(`UPDATE reminder_jobs SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp() WHERE tenant_id = $1 AND id = ANY($2::text[])`, [tenantId, cancelledReminderIds]);
+        return { cancelledMessageIds, cancelledOutboxIds, cancelledReminderIds, suppressedInFlightMessageIds };
+      },
     };
   }
 }
