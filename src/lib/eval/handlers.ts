@@ -167,6 +167,144 @@ function applyTonePrefix(
   return prefix ? `${prefix} ${withoutGreeting}` : withoutGreeting;
 }
 
+function detectTurnLanguage(
+  text: string,
+  persisted: SupportedLanguage
+): SupportedLanguage {
+  if (/[\u0B80-\u0BFF]/.test(text)) return "ta";
+  if (/[\u0900-\u097F]/.test(text)) return "hi";
+  if (
+    /\b(?:kal|aaj|parso|subah|dopahar|shaam|nahi|nahin|chahiye|bhej|kar|mera|mujhe|bhai|haan|ji)\b/i.test(
+      text
+    )
+  ) {
+    return "hinglish";
+  }
+  return persisted;
+}
+
+function localizeEvalReply(
+  lang: SupportedLanguage,
+  kind:
+    | "reattempt_confirm"
+    | "prepaid_confirm"
+    | "address_confirm"
+    | "address_missing"
+    | "address_invalid_pin"
+    | "address_unserviceable"
+    | "address_check_failed"
+    | "rto_confirm"
+    | "rto_explicit_required"
+    | "escalated"
+    | "clarify",
+  params: { awb: string; pincode?: string | null }
+): string {
+  const { awb } = params;
+  const pincode = params.pincode ?? "";
+  if (lang === "hi") {
+    switch (kind) {
+      case "reattempt_confirm":
+        return `हम आपके पार्सल ${awb} की दोबारा डिलीवरी शेड्यूल कर सकते हैं। पुष्टि के लिए कृपया YES लिखकर भेजें।`;
+      case "prepaid_confirm":
+        return `हम आपके पार्सल ${awb} को प्रीपेड में बदलने के लिए पेमेंट लिंक का अनुरोध कर सकते हैं। कृपया ध्यान दें कि इससे भुगतान पूरा होने की पुष्टि नहीं होती। पुष्टि के लिए कृपया YES लिखकर भेजें।`;
+      case "address_confirm":
+        return `पिनकोड ${pincode} डिलीवरी के लिए उपलब्ध है। हम पार्सल ${awb} का पता अपडेट कर सकते हैं। पुष्टि के लिए कृपया YES लिखकर भेजें।`;
+      case "address_missing":
+        return "कृपया पूरा नया पता भेजें जिसमें मकान/फ्लैट नंबर, लैंडमार्क, शहर और 6 अंकों का पिनकोड शामिल हो।";
+      case "address_invalid_pin":
+        return "यह पिनकोड अमान्य है। कृपया 6 अंकों का सही पिनकोड भेजें।";
+      case "address_unserviceable":
+        return `क्षमा करें, पिनकोड ${pincode} वर्तमान में डिलीवरी के लिए उपलब्ध नहीं है। कृपया कोई दूसरा उपलब्ध पिनकोड भेजें।`;
+      case "address_check_failed":
+        return `हम अभी पिनकोड ${pincode} की सेवा उपलब्धता की जांच नहीं कर सके, इसलिए पता अपडेट नहीं किया गया है।`;
+      case "rto_confirm":
+        return `पार्सल ${awb} के लिए आपका रिफ्यूज़ल दर्ज कर लिया गया है। क्या आप इसे वापस (RTO) भेजने की पुष्टि करते हैं? कृपया YES लिखकर भेजें।`;
+      case "rto_explicit_required":
+        return "पार्सल वापस (RTO) भेजने से पहले कृपया स्पष्ट रूप से बताएं कि आप यह ऑर्डर लेना नहीं चाहते और इसे वापस कराना चाहते हैं।";
+      case "escalated":
+        return "इस पार्सल के लिए ऑटोमेटेड मैसेज रोक दिए गए हैं और आपका मामला हमारी सपोर्ट टीम को सौंप दिया गया है।";
+      case "clarify":
+        return "आपके जवाब के लिए धन्यवाद। कृपया अपना पसंदीदा डिलीवरी विकल्प बताएं (नई तारीख व स्लॉट, नया पता व पिनकोड, प्रीपेड स्विच, या ऑर्डर वापस करना)।";
+    }
+  }
+  if (lang === "ta") {
+    switch (kind) {
+      case "reattempt_confirm":
+        return `உங்கள் பார்சல் ${awb} க்கு மீண்டும் டெலிவரி ஏற்பாடு செய்யலாம். உறுதிப்படுத்த தயவுசெய்து YES என பதிலளிக்கவும்.`;
+      case "prepaid_confirm":
+        return `உங்கள் பார்சல் ${awb} ஐ ப்ரீபெய்டாக மாற்ற பேமெண்ட் இணைப்பைக் கோரலாம். இது கட்டணம் முடிந்ததை உறுதிப்படுத்தாது என்பதை நினைவில் கொள்ளவும். உறுதிப்படுத்த YES என பதிலளிக்கவும்.`;
+      case "address_confirm":
+        return `பின்கோடு ${pincode} டெலிவரிக்கு கிடைக்கிறது. பார்சல் ${awb} முகவரியைப் புதுப்பிக்கலாம். உறுதிப்படுத்த YES என பதிலளிக்கவும்.`;
+      case "address_missing":
+        return "வீடு/பிளாட் எண், அடையாளம் (landmark), நகரம் மற்றும் 6 இலக்க பின்கோடு கொண்ட முழுப் புதிய முகவரியைப் பகிரவும்.";
+      case "address_invalid_pin":
+        return "இந்த பின்கோடு தவறானது. தயவுசெய்து 6 இலக்க சரியான பின்கோடை வழங்கவும்.";
+      case "address_unserviceable":
+        return `மன்னிக்கவும், பின்கோடு ${pincode} தற்போது டெலிவரிக்கு கிடைக்கவில்லை. மாற்று பின்கோடைப் பகிரவும்.`;
+      case "address_check_failed":
+        return `பின்கோடு ${pincode} சேவையை இப்போது சரிபார்க்க முடியவில்லை, எனவே முகவரி மாற்றம் செய்யப்படவில்லை.`;
+      case "rto_confirm":
+        return `பார்சல் ${awb} க்கான உங்கள் மறுப்பு பதிவு செய்யப்பட்டுள்ளது. திருப்பி அனுப்ப (RTO) உறுதிப்படுத்த YES என பதிலளிக்கவும்.`;
+      case "rto_explicit_required":
+        return "ஆர்டரை திருப்பி அனுப்புவதற்கு (RTO) முன், இந்த ஆர்டரை நீங்கள் மறுக்கிறீர்கள் என்பதைத் தெளிவாக உறுதிப்படுத்தவும்.";
+      case "escalated":
+        return "இந்த பார்சலுக்கான தானியங்கி செய்திகள் நிறுத்தப்பட்டு, உங்கள் கோரிக்கை எங்கள் ஆதரவு குழுவிற்கு அனுப்பப்பட்டுள்ளது.";
+      case "clarify":
+        return "உங்கள் பதிலுக்கு நன்றி. உங்கள் விருப்பமான டெலிவரி தேர்வைப் பகிரவும் (புதிய தேதி/நேரம், புதிய முகவரி மற்றும் பின்கோடு, ப்ரீபெய்ட் மாற்றம், அல்லது மறுப்பு).";
+    }
+  }
+  if (lang === "hinglish") {
+    switch (kind) {
+      case "reattempt_confirm":
+        return `Hum aapke shipment ${awb} ki reattempt delivery schedule kar sakte hain. Confirm karne ke liye please YES reply karein.`;
+      case "prepaid_confirm":
+        return `Hum aapke shipment ${awb} ko prepaid par switch karne ke liye payment link request kar sakte hain. Note: yeh payment completion confirm nahi karta. Confirm karne ke liye YES reply karein.`;
+      case "address_confirm":
+        return `Pincode ${pincode} serviceable hai. Hum shipment ${awb} ka address update kar sakte hain. Confirm karne ke liye please YES reply karein.`;
+      case "address_missing":
+        return "Please apna full updated address share karein (house/flat line, landmark, city aur 6-digit pincode).";
+      case "address_invalid_pin":
+        return "Yeh pincode invalid hai. Please valid 6-digit pincode share karein.";
+      case "address_unserviceable":
+        return `Sorry, pincode ${pincode} abhi delivery ke liye serviceable nahi hai. Please koi alternate serviceable pincode batayein.`;
+      case "address_check_failed":
+        return `Hum abhi pincode ${pincode} ki serviceability verify nahi kar sake, isliye address change queue nahi hua.`;
+      case "rto_confirm":
+        return `Shipment ${awb} ke liye aapka refusal record kar liya gaya hai. RTO confirm karne ke liye please YES reply karein.`;
+      case "rto_explicit_required":
+        return "RTO start karne se pehle please clearly confirm karein ki aap order refuse kar rahe hain aur return chahte hain.";
+      case "escalated":
+        return "Is shipment ke automated messages pause kar diye gaye hain aur aapka case support team ko escalate kar diya gaya hai.";
+      case "clarify":
+        return "Aapke reply ke liye thank you. Please apna preferred option share karein (new date & slot, updated address + pincode, prepaid switch, ya refusal).";
+    }
+  }
+  switch (kind) {
+    case "reattempt_confirm":
+      return `I can proceed with reattempt for shipment ${awb}. Please reply YES to confirm.`;
+    case "prepaid_confirm":
+      return `I can switch payment mode to prepaid for shipment ${awb}. Please note this requests a payment link from TMS and does not confirm payment completion. Please reply YES to confirm.`;
+    case "address_confirm":
+      return `I checked pincode ${pincode} and it is serviceable. I can proceed with address update for shipment ${awb}. Please reply YES to confirm.`;
+    case "address_missing":
+      return "Please share your full updated address including house/flat line, landmark, city, and 6-digit pincode.";
+    case "address_invalid_pin":
+      return "That pincode is invalid. Please provide a valid 6-digit pincode.";
+    case "address_unserviceable":
+      return `Sorry, pincode ${pincode} is not currently serviceable for delivery. Please share an alternate serviceable pincode.`;
+    case "address_check_failed":
+      return `We could not verify serviceability for pincode ${pincode} right now, so no address change was queued.`;
+    case "rto_confirm":
+      return `I have recorded your refusal for shipment ${awb}. I can proceed with rto for shipment ${awb}. Please reply YES to confirm.`;
+    case "rto_explicit_required":
+      return "Before we initiate return-to-origin (RTO), please clearly confirm that you are refusing this order and want it returned.";
+    case "escalated":
+      return "Automated messages have been paused for this shipment and your case has been escalated to our support team.";
+    case "clarify":
+      return "Thank you for your reply. Please share your preferred delivery option (new date & slot, updated address with pincode, prepaid switch, or refusal) so we can update your shipment.";
+  }
+}
+
 async function resolveBrandConfig(
   services: EvalHandlerServices,
   brandId: string
@@ -591,13 +729,17 @@ export async function handleEvalConversationMessage(
     const tenantId = services.tenantId;
     const nowFn = services.now ?? (() => new Date());
 
-    // Capture current conversation version and any active confirmation BEFORE
-    // processInboundMessage() transitions the confirmation to `confirmed`.
+    // Capture current conversation version, persisted language, and any active
+    // confirmation BEFORE processInboundMessage() transitions the confirmation to `confirmed`.
     const pre = await services.store.withTransaction(async (tx) => {
       const conv = await tx.loadConversation(tenantId, conversationId);
       if (!conv) return null;
       const activeConf = await tx.getActiveConfirmation(tenantId, conversationId);
-      return { conv, activeConf };
+      const initMsg = await tx.getMessageById(
+        tenantId,
+        `eval:init:${conv.ndr_id}`
+      );
+      return { conv, activeConf, initLanguage: initMsg?.language ?? null };
     });
     if (!pre) {
       return {
@@ -606,6 +748,14 @@ export async function handleEvalConversationMessage(
         headers: { ...NO_STORE_HEADERS },
       };
     }
+    const persistedLanguage: SupportedLanguage =
+      pre.initLanguage === "hi" ||
+      pre.initLanguage === "ta" ||
+      pre.initLanguage === "hinglish" ||
+      pre.initLanguage === "en"
+        ? pre.initLanguage
+        : "en";
+    const replyLanguage = detectTurnLanguage(text, persistedLanguage);
 
     const payloadHash = sha256Hex(
       canonicalizeJson({
@@ -635,6 +785,7 @@ export async function handleEvalConversationMessage(
       providerMessageId: msgId,
       text,
       payloadHash,
+      preferredLanguage: replyLanguage,
       inboundMessageId,
       rawTextEncrypted: services.encryptMessageText(
         tenantId,
@@ -723,8 +874,9 @@ export async function handleEvalConversationMessage(
         }
       }
     } else if (result.escalatedToHuman || result.state === "HUMAN_TAKEOVER") {
-      replyText =
-        "Automated messages have been paused for this shipment and your case has been escalated to our support team.";
+      replyText = localizeEvalReply(replyLanguage, "escalated", {
+        awb: pre.conv.awb,
+      });
     } else if (result.authorizedAction) {
       if (!isActionAllowedForBrand(brandConfig, result.authorizedAction)) {
         replyText = `This brand does not permit automated ${result.authorizedAction.replace(/_/g, " ")} updates. A support agent will review your request.`;
@@ -909,8 +1061,9 @@ export async function handleEvalConversationMessage(
             entities.pincode?.trim()
         );
         if (!hasAllFields) {
-          replyText =
-            "Please share your full updated address including house/flat line, landmark, city, and 6-digit pincode.";
+          replyText = localizeEvalReply(replyLanguage, "address_missing", {
+            awb: pre.conv.awb,
+          });
         } else {
           const svc = await checkAndPersistServiceability({
             services,
@@ -922,12 +1075,25 @@ export async function handleEvalConversationMessage(
           if (!svc.ok) {
             replyText =
               svc.reason === "invalid_pincode"
-                ? "That pincode is invalid. Please provide a valid 6-digit pincode."
+                ? localizeEvalReply(replyLanguage, "address_invalid_pin", {
+                    awb: pre.conv.awb,
+                    pincode: entities.pincode,
+                  })
                 : svc.reason === "unserviceable"
-                  ? `Sorry, pincode ${entities.pincode} is not currently serviceable for delivery. Please share an alternate serviceable pincode.`
-                  : `We could not verify serviceability for pincode ${entities.pincode} right now, so no address change was queued.`;
+                  ? localizeEvalReply(replyLanguage, "address_unserviceable", {
+                      awb: pre.conv.awb,
+                      pincode: entities.pincode,
+                    })
+                  : localizeEvalReply(replyLanguage, "address_check_failed", {
+                      awb: pre.conv.awb,
+                      pincode: entities.pincode,
+                    });
           } else {
-            const questionText = `I checked pincode ${entities.pincode} and it is serviceable. I can proceed with address update for shipment ${pre.conv.awb}. Please reply YES to confirm.`;
+            const questionText = localizeEvalReply(
+              replyLanguage,
+              "address_confirm",
+              { awb: pre.conv.awb, pincode: entities.pincode }
+            );
             await services.store.withTransaction(async (tx) => {
               const latestConv = await tx.loadConversation(
                 tenantId,
@@ -977,10 +1143,15 @@ export async function handleEvalConversationMessage(
           !evaluateExplicitRefusal(text).explicitRefusal ||
           !result.inboxEventId
         ) {
-          replyText =
-            "Before we initiate return-to-origin (RTO), please clearly confirm that you are refusing this order and want it returned.";
+          replyText = localizeEvalReply(
+            replyLanguage,
+            "rto_explicit_required",
+            { awb: pre.conv.awb }
+          );
         } else {
-          const questionText = `I have recorded your refusal for shipment ${pre.conv.awb}. I can proceed with rto for shipment ${pre.conv.awb}. Please reply YES to confirm.`;
+          const questionText = localizeEvalReply(replyLanguage, "rto_confirm", {
+            awb: pre.conv.awb,
+          });
           await services.store.withTransaction(async (tx) => {
             const latestConv = await tx.loadConversation(
               tenantId,
@@ -1029,8 +1200,12 @@ export async function handleEvalConversationMessage(
       } else {
         const questionText =
           confirmableAction === "prepaid"
-            ? `I can switch payment mode to prepaid for shipment ${pre.conv.awb}. Please note this requests a payment link from TMS and does not confirm payment completion. Please reply YES to confirm.`
-            : `I can proceed with ${confirmableAction.replace(/_/g, " ")} for shipment ${pre.conv.awb}. Please reply YES to confirm.`;
+            ? localizeEvalReply(replyLanguage, "prepaid_confirm", {
+                awb: pre.conv.awb,
+              })
+            : localizeEvalReply(replyLanguage, "reattempt_confirm", {
+                awb: pre.conv.awb,
+              });
 
         // Persist the active confirmation and advance the state machine to AWAITING_CONFIRMATION
         // so the customer's next "YES" is verified against a real DB confirmation record.
@@ -1077,8 +1252,9 @@ export async function handleEvalConversationMessage(
       replyText =
         "Please let me know your preferred language (English, Hindi, Hinglish, or Tamil).";
     } else {
-      replyText =
-        "Thank you for your reply. Please share your preferred delivery option (new date & slot, updated address with pincode, prepaid switch, or refusal) so we can update your shipment.";
+      replyText = localizeEvalReply(replyLanguage, "clarify", {
+        awb: pre.conv.awb,
+      });
     }
 
     return {

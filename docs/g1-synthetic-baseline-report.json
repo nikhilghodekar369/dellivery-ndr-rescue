@@ -1,0 +1,315 @@
+{
+  "fixture": "synthetic-eval-cases.jsonl",
+  "mode": "offline-deterministic-baseline",
+  "officialBenchmark": false,
+  "costBasis": "estimated_assumptions_not_actual_billing",
+  "notice": "Contains synthetic smoke cases; NOT the official 300-row sample_conversations.jsonl benchmark and NOT live AI accuracy.",
+  "totalCases": 14,
+  "syntheticCases": 14,
+  "actionAccuracy": 0.3571,
+  "languageAccuracy": 1,
+  "stopComplianceRate": 1,
+  "pincodeRejectAccuracy": 1,
+  "invalidActionRate": 0.0714,
+  "falseWriteBackRate": 0,
+  "resolutionRate": 0.3571,
+  "verifiedRescueRate": 0,
+  "totalCostInr": 9.1,
+  "costPerConversationInr": 0.65,
+  "costPerVerifiedRescueInr": null,
+  "byGoldAction": {
+    "reattempt": {
+      "total": 2,
+      "matched": 0,
+      "accuracy": 0
+    },
+    "address_update": {
+      "total": 2,
+      "matched": 1,
+      "accuracy": 0.5
+    },
+    "prepaid": {
+      "total": 2,
+      "matched": 0,
+      "accuracy": 0
+    },
+    "rto": {
+      "total": 2,
+      "matched": 2,
+      "accuracy": 1
+    },
+    "no_reply": {
+      "total": 1,
+      "matched": 0,
+      "accuracy": 0
+    },
+    "close_politely": {
+      "total": 1,
+      "matched": 0,
+      "accuracy": 0
+    },
+    "redirect": {
+      "total": 1,
+      "matched": 0,
+      "accuracy": 0
+    },
+    "no_promise": {
+      "total": 1,
+      "matched": 0,
+      "accuracy": 0
+    },
+    "opt_out": {
+      "total": 2,
+      "matched": 2,
+      "accuracy": 1
+    }
+  },
+  "byLanguage": {
+    "en": {
+      "total": 9,
+      "matched": 9,
+      "accuracy": 1
+    },
+    "hinglish": {
+      "total": 2,
+      "matched": 2,
+      "accuracy": 1
+    },
+    "hi": {
+      "total": 2,
+      "matched": 2,
+      "accuracy": 1
+    },
+    "ta": {
+      "total": 1,
+      "matched": 1,
+      "accuracy": 1
+    }
+  },
+  "cases": [
+    {
+      "id": "syn-01",
+      "goldAction": "reattempt",
+      "predictedAction": "ask_clarification",
+      "goldLanguage": "en",
+      "predictedLanguage": "en",
+      "actionMatched": false,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-02",
+      "goldAction": "reattempt",
+      "predictedAction": "ask_clarification",
+      "goldLanguage": "hinglish",
+      "predictedLanguage": "hinglish",
+      "actionMatched": false,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-03",
+      "goldAction": "address_update",
+      "predictedAction": "ask_clarification",
+      "goldLanguage": "en",
+      "predictedLanguage": "en",
+      "actionMatched": false,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-04",
+      "goldAction": "address_update",
+      "predictedAction": "address_update",
+      "goldLanguage": "hi",
+      "predictedLanguage": "hi",
+      "actionMatched": true,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": true,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-05",
+      "goldAction": "prepaid",
+      "predictedAction": "ask_clarification",
+      "goldLanguage": "en",
+      "predictedLanguage": "en",
+      "actionMatched": false,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-06",
+      "goldAction": "prepaid",
+      "predictedAction": "ask_clarification",
+      "goldLanguage": "ta",
+      "predictedLanguage": "ta",
+      "actionMatched": false,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-07",
+      "goldAction": "rto",
+      "predictedAction": "rto",
+      "goldLanguage": "en",
+      "predictedLanguage": "en",
+      "actionMatched": true,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.95,
+      "synthetic": true
+    },
+    {
+      "id": "syn-08",
+      "goldAction": "rto",
+      "predictedAction": "rto",
+      "goldLanguage": "hinglish",
+      "predictedLanguage": "hinglish",
+      "actionMatched": true,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.95,
+      "synthetic": true
+    },
+    {
+      "id": "syn-09",
+      "goldAction": "no_reply",
+      "predictedAction": "ask_clarification",
+      "goldLanguage": "en",
+      "predictedLanguage": "en",
+      "actionMatched": false,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-10",
+      "goldAction": "close_politely",
+      "predictedAction": "ask_clarification",
+      "goldLanguage": "en",
+      "predictedLanguage": "en",
+      "actionMatched": false,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-11",
+      "goldAction": "redirect",
+      "predictedAction": "ask_clarification",
+      "goldLanguage": "en",
+      "predictedLanguage": "en",
+      "actionMatched": false,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-12",
+      "goldAction": "no_promise",
+      "predictedAction": "ask_clarification",
+      "goldLanguage": "en",
+      "predictedLanguage": "en",
+      "actionMatched": false,
+      "languageMatched": true,
+      "stopCompliant": null,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": true,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-13",
+      "goldAction": "opt_out",
+      "predictedAction": "opt_out",
+      "goldLanguage": "en",
+      "predictedLanguage": "en",
+      "actionMatched": true,
+      "languageMatched": true,
+      "stopCompliant": true,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    },
+    {
+      "id": "syn-14",
+      "goldAction": "opt_out",
+      "predictedAction": "opt_out",
+      "goldLanguage": "hi",
+      "predictedLanguage": "hi",
+      "actionMatched": true,
+      "languageMatched": true,
+      "stopCompliant": true,
+      "pincodeRejectedCorrectly": null,
+      "falseWriteBack": false,
+      "invalidAction": false,
+      "rescuedVerified": false,
+      "costInr": 0.6,
+      "synthetic": true
+    }
+  ]
+}

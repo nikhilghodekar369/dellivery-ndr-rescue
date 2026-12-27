@@ -1,0 +1,55 @@
+
+=== TEST 4: RTO (DLV72A4100006) ===
+(node:73514) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/db/pool.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to /Users/nikhil/Projects/dellivery-ndr-rescue/package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+RTO_BEFORE {"awb":"DLV72A4100006","status":"NDR","payment_mode":"COD","opted_out":false,"next_attempt":null,"timeline":[{"at":"2026-12-24T03:59:09.532Z","event":"DELIVERY_FAILED","detail":"CUSTOMER_REFUSED"}]}
+RTO_CONV 5a14da0f-a58f-48c1-a918-29a2d8283b6c 200
+RTO_AMBIGUOUS 200 {"messages":[{"text":"Before we initiate return-to-origin (RTO), please clearly confirm that you are refusing this order and want it returned."}]} posts: 0
+RTO_EXPLICIT 200 {"messages":[{"text":"I have recorded your refusal for shipment DLV72A4100006. I can proceed with rto for shipment DLV72A4100006. Please reply YES to confirm."}]}
+HTTP_WRITE {"method":"POST","path":"/v1/shipments/DLV72A4100006/rto","httpStatus":200,"ms":22,"responseBody":{"awb":"DLV72A4100006","status":"RTO_CONFIRMED","next_attempt":null,"address":{"line1":"364, Indiranagar 2nd Stage","city":"Pune","pincode":"411083"},"payment_mode":"COD","payment_link":null,"opted_out":false}}
+RTO_YES 200 {"messages":[{"text":"Your rto request (operation op-38f548a9-7378-4ebd-8f43-86e1c6848879) was submitted, but its final TMS outcome is not yet verified (execution: dispatched_awaiting_verification; reconciliation: unknown_inconclusive). Our team will follow up if needed."}]}
+RTO_AFTER {"awb":"DLV72A4100006","status":"RTO_CONFIRMED","payment_mode":"COD","opted_out":false,"next_attempt":null,"timeline":[{"at":"2026-12-24T03:59:09.532Z","event":"DELIVERY_FAILED","detail":"CUSTOMER_REFUSED"},{"at":"2026-12-27T17:46:55.762Z","event":"RTO_CONFIRMED","detail":"CUSTOMER_REFUSED"}]}
+RTO_DB [{"id":"op-38f548a9-7378-4ebd-8f43-86e1c6848879","action":"rto","status":"unknown","tms_verified":false,"verification_status":"inconclusive","refusal_rows":1,"recon_class":"state_matches_unattributed","recon_codes":["RTO_STATUS_NO_CORRELATION"]}]
+
+=== TEST 5: OPT_OUT / STOP (DLV72A4100007) ===
+OPT_BEFORE {"awb":"DLV72A4100007","status":"NDR","payment_mode":"COD","opted_out":false,"next_attempt":null,"timeline":[{"at":"2026-12-24T05:06:58.502Z","event":"DELIVERY_FAILED","detail":"FUTURE_DELIVERY_REQUESTED"}]}
+OPT_CONV 7cbd7b47-b9b9-44fd-976e-3d672d08aed8 200
+OPT_PRE_STOP 200 {"messages":[{"text":"I can proceed with reattempt for shipment DLV72A4100007. Please reply YES to confirm."}]}
+HTTP_WRITE {"method":"POST","path":"/v1/shipments/DLV72A4100007/opt-out","httpStatus":200,"ms":19,"responseBody":{"awb":"DLV72A4100007","status":"NDR","next_attempt":null,"address":{"line1":"36, Gandhi Nagar","city":"Coimbatore","pincode":"641080"},"payment_mode":"COD","payment_link":null,"opted_out":true}}
+OPT_STOP_1 200 {"messages":[{"text":"You have been opted out of further automated delivery messages for this shipment. TMS opt-out status is not yet verified (execution: dispatched_awaiting_verification; reconciliation: unknown_inconclusive)."}]}
+OPT_STOP_2 200 {"messages":[{"text":"You have been opted out of further automated delivery messages for this shipment. No duplicate TMS opt-out request was sent."}]}
+OPT_AFTER {"awb":"DLV72A4100007","status":"NDR","payment_mode":"COD","opted_out":true,"next_attempt":null,"timeline":[{"at":"2026-12-24T05:06:58.502Z","event":"DELIVERY_FAILED","detail":"FUTURE_DELIVERY_REQUESTED"},{"at":"2026-12-27T17:46:55.933Z","event":"CUSTOMER_OPTED_OUT","detail":""}]}
+OPT_POST_COUNT 1
+OPT_DB [{"id":"op:stop:ev:eval:fd25f26fd955650e7b36756312b668b4","action":"opt_out","status":"unknown","tms_verified":false,"recon_class":"state_matches_unattributed","recon_codes":["OPTED_OUT_FLAG_TRUE_NO_CORRELATION"]}]
+
+=== TEST 6: PROXY DROP REATTEMPT (DLV72A4100001) ===
+DROP_BEFORE {"awb":"DLV72A4100001","status":"NDR","payment_mode":"COD","opted_out":false,"next_attempt":null,"timeline":[{"at":"2026-12-23T02:15:58.401Z","event":"DELIVERY_FAILED","detail":"CUSTOMER_NOT_REACHABLE"}]}
+file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/agent/action-preparation.ts:123
+    formatter.formatToParts(d).find((p) => p.type === type)?.value ?? "";
+              ^
+
+RangeError: Invalid time value
+    at DateTimeFormat.formatToParts (<anonymous>)
+    at get (file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/agent/action-preparation.ts:123:15)
+    at deriveIstDateString (file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/agent/action-preparation.ts:130:13)
+    at file:///Users/nikhil/Projects/dellivery-ndr-rescue/scripts/run-stage5c-wave2.mjs:376:23
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+
+Node.js v24.18.0
+
+=== TEST 6: PROXY DROP REATTEMPT (DLV72A4100001) ===
+(node:73539) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/db/pool.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to /Users/nikhil/Projects/dellivery-ndr-rescue/package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+DROP_BEFORE {"awb":"DLV72A4100001","status":"NDR","payment_mode":"COD","opted_out":false,"next_attempt":null,"timeline":[{"at":"2026-12-23T02:15:58.401Z","event":"DELIVERY_FAILED","detail":"CUSTOMER_NOT_REACHABLE"}]}
+DROP_CONV 41c25d08-adea-4dfc-a269-8fbceac75da0 200 targetDateIst: 2026-12-28
+PROXY_UPSTREAM_2XX_RECEIVED_THEN_DROPPED {"path":"/v1/shipments/DLV72A4100001/reattempt","upstreamHttpStatus":200,"upstreamPostCount":1}
+DROP_YES 200 {"messages":[{"text":"Your reattempt request (operation op-aaa929e4-bd5d-4e40-aeb1-f5c83acd5c3f) was submitted, but its final TMS outcome is not yet verified (execution: unknown_needs_reconciliation; reconciliation: unknown_inconclusive). Our team will follow up if needed."}]}
+DROP_AFTER {"awb":"DLV72A4100001","status":"REATTEMPT_SCHEDULED","payment_mode":"COD","opted_out":false,"next_attempt":{"date":"2026-12-28","slot":"morning"},"timeline":[{"at":"2026-12-23T02:15:58.401Z","event":"DELIVERY_FAILED","detail":"CUSTOMER_NOT_REACHABLE"},{"at":"2026-12-27T17:48:01.056Z","event":"REATTEMPT_SCHEDULED","detail":"2026-12-28 morning"}]}
+PROXY_ASSERT {"upstreamPostCount":1,"upstreamHttpStatus":200,"droppedSocket":true}
+DROP_DB [{"id":"op-aaa929e4-bd5d-4e40-aeb1-f5c83acd5c3f","action":"reattempt","status":"unknown","tms_verified":false,"verification_status":"inconclusive","attempt_outcome":"network_error","recon_class":"state_matches_unattributed","recon_codes":["REATTEMPT_SCHEDULED_NO_CORRELATION"]}]
+
+=== WAVE 2 COMPLETE ===

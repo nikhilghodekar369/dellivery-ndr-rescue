@@ -1467,6 +1467,68 @@ describe("Evaluation API route-level integration", () => {
     );
     assert.equal(decrypted, inboundText);
   });
+
+  it("keeps confirmation prompts and clarifications in Tamil and Hindi across turns", async () => {
+    for (const tc of [
+      {
+        awb: "AWB-ML-TA",
+        ndrId: "NDR-ML-TA",
+        lang: "ta",
+        text: "எனக்கு நாளை மதியம் டெலிவரி வேண்டும்",
+        expectedScript: /[\u0B80-\u0BFF]/,
+      },
+      {
+        awb: "AWB-ML-HI",
+        ndrId: "NDR-ML-HI",
+        lang: "hi",
+        text: "कल सुबह डिलीवरी कर दीजिए",
+        expectedScript: /[\u0900-\u097F]/,
+      },
+    ]) {
+      const clk = makeFakeNow();
+      const store = new InMemoryConversationStore({ now: clk.now });
+      const ndr = makeNdr(tc.awb, tc.ndrId, "CUSTOMER_NOT_REACHABLE");
+      ndr.customer.preferred_language = tc.lang;
+      const { services } = makeServices({
+        store,
+        ndrs: [ndr],
+        clock: clk.now,
+        llmResponses: [
+          {
+            language: tc.lang,
+            language_confidence: 0.98,
+            intent: "reattempt",
+            intent_confidence: 0.95,
+            entities: { day_offset: 1, slot: "morning" },
+            entity_confidence: 0.92,
+            ambiguous: false,
+          },
+        ],
+      });
+      const created = await handleCreateEvalConversation(
+        postJson("http://localhost/api/eval/conversations", {
+          awb: tc.awb,
+          tms_api_key: TENANT_TMS_KEY,
+        }),
+        () => services,
+        true
+      );
+      const convId = String(created.body.conversation_id);
+      clk.advance(1000);
+      const turn1 = await handleEvalConversationMessage(
+        postJson(`http://localhost/api/eval/conversations/${convId}/messages`, {
+          text: tc.text,
+        }),
+        convId,
+        () => services,
+        true
+      );
+      assert.equal(turn1.status, 200);
+      const reply = String((turn1.body.messages as Array<{ text: string }>)[0].text);
+      assert.match(reply, tc.expectedScript, `expected ${tc.lang} script in "${reply}"`);
+      assert.match(reply, /YES/);
+    }
+  });
 });
 
 // Keep crypto import used for lint cleanliness
