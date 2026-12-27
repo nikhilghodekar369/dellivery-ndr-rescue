@@ -1839,7 +1839,7 @@ describe("persistence contract tests (in-memory)", () => {
         attemptId: "att-opt-1",
         outboxId: "ob-opt-1",
         claim: { workerId: "w1", leaseToken: claimed!.lease_token },
-        retryAfterIso: "2026-12-26T10:05:00.000Z",
+        retryAfterMs: 300_000,
       });
       assert.equal(deferred, true);
       assert.equal((await tx.getOperation("t1", "op-opt-1"))?.status, "pending");
@@ -2000,7 +2000,7 @@ describe("persistence contract tests (in-memory)", () => {
         attemptId: "att-429-1",
         outboxId: "ob-429",
         claim: { workerId: "w1", leaseToken: claim1!.lease_token },
-        retryAfterIso: "2026-12-26T10:02:00.000Z",
+        retryAfterMs: 120_000,
       });
       assert.equal(deferred, true);
 
@@ -2272,7 +2272,7 @@ describe("persistence contract tests (in-memory)", () => {
           attemptId,
           outboxId: `ob-429-${kind}`,
           claim: { workerId: "worker-429", leaseToken: claim!.lease_token },
-          retryAfterIso: "2026-12-26T10:02:00.000Z",
+          retryAfterMs: 120_000,
         });
         if (!deferred) {
           assert.equal((await tx.getOperation("t1", `op-429-${kind}`))?.status, "in_flight");
@@ -2433,7 +2433,7 @@ describe("persistence contract tests (in-memory)", () => {
           attemptId: "attempt-cross-c",
           outboxId: "ob-cross-a",
           claim: { workerId: "worker-a", leaseToken: claimA!.lease_token },
-          retryAfterIso: "2026-12-26T10:02:00.000Z",
+          retryAfterMs: 120_000,
         }),
         false
       );
@@ -2444,7 +2444,7 @@ describe("persistence contract tests (in-memory)", () => {
           attemptId: "attempt-cross-b",
           outboxId: "ob-cross-a",
           claim: { workerId: "worker-a", leaseToken: claimA!.lease_token },
-          retryAfterIso: "2026-12-26T10:02:00.000Z",
+          retryAfterMs: 120_000,
         }),
         false
       );

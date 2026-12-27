@@ -17,7 +17,12 @@ import {
   TimelinePayloadSchemas,
   evaluateExplicitRefusal,
   type ActionAuthorizationSnapshot,
+  type AttemptExternalResultConflictRecord,
+  type AttemptExternalResultConflictResolutionRecord,
+  type AttemptExternalResultRecord,
+  type ClaimOutboxLeaseOnlyResult,
   type ConversationStore,
+  type ExternalResultCategory,
   type InboxClaimCompletionStatus,
   type InboxEventRecord,
   type InsertInboxEventInput,
@@ -58,6 +63,9 @@ export class InMemoryConversationStore implements ConversationStore {
   private serviceabilityChecks = new Map<string, ServiceabilityCheckRecord>();
   private operationAttempts = new Map<string, OperationAttemptRecord>();
   private operationAttemptEvents: OperationAttemptEventRecord[] = [];
+  private attemptExternalResults = new Map<string, AttemptExternalResultRecord>();
+  private externalResultConflicts = new Map<string, AttemptExternalResultConflictRecord>();
+  private externalResultConflictResolutions = new Map<string, AttemptExternalResultConflictResolutionRecord>();
   private outbox = new Map<string, OutboxEventRecord>();
   private reminders = new Map<string, ReminderJobRecord>();
   private timeline: TimelineEventRecord[] = [];
@@ -93,6 +101,9 @@ export class InMemoryConversationStore implements ConversationStore {
       serviceabilityChecks: clone(this.serviceabilityChecks),
       operationAttempts: clone(this.operationAttempts),
       operationAttemptEvents: clone(this.operationAttemptEvents),
+      attemptExternalResults: clone(this.attemptExternalResults),
+      externalResultConflicts: clone(this.externalResultConflicts),
+      externalResultConflictResolutions: clone(this.externalResultConflictResolutions),
       outbox: clone(this.outbox),
       reminders: clone(this.reminders),
       timeline: clone(this.timeline),
@@ -111,6 +122,9 @@ export class InMemoryConversationStore implements ConversationStore {
       this.serviceabilityChecks = snap.serviceabilityChecks;
       this.operationAttempts = snap.operationAttempts;
       this.operationAttemptEvents = snap.operationAttemptEvents;
+      this.attemptExternalResults = snap.attemptExternalResults;
+      this.externalResultConflicts = snap.externalResultConflicts;
+      this.externalResultConflictResolutions = snap.externalResultConflictResolutions;
       this.outbox = snap.outbox;
       this.reminders = snap.reminders;
       this.timeline = snap.timeline;
@@ -386,6 +400,7 @@ export class InMemoryConversationStore implements ConversationStore {
     };
 
     return {
+      getTrustedNow: async () => new Date(this.nowFn().getTime()),
       insertInboxEvent: async (event: InsertInboxEventInput) => {
         if (event.conversation_id !== null) {
           assertConversationForTenant(event.tenant_id, event.conversation_id);
@@ -965,6 +980,7 @@ export class InMemoryConversationStore implements ConversationStore {
         tmsVerified,
         errorCode,
         disposition,
+        nextActionAt,
       }: {
         tenantId: string;
         operationId: string;
@@ -972,6 +988,7 @@ export class InMemoryConversationStore implements ConversationStore {
         tmsVerified: boolean;
         errorCode?: string | null;
         disposition?: OperationalDisposition;
+        nextActionAt?: string | null;
       }) => {
         const op = this.operations.get(operationId);
         if (!op || op.tenant_id !== tenantId) {
@@ -989,6 +1006,9 @@ export class InMemoryConversationStore implements ConversationStore {
         if (disposition !== undefined) {
           op.disposition = disposition;
         }
+        if (nextActionAt !== undefined) {
+          op.next_action_at = nextActionAt;
+        }
         if (status === "succeeded") {
           op.verification_status = "verified";
           op.verified_at = nowIso();
@@ -1001,6 +1021,18 @@ export class InMemoryConversationStore implements ConversationStore {
         const op = this.operations.get(operationId);
         if (!op || op.tenant_id !== tenantId) return null;
         return clone(op);
+      },
+
+      getOperationAttempt: async (tenantId, attemptId) => {
+        const att = this.operationAttempts.get(attemptId);
+        if (!att || att.tenant_id !== tenantId) return null;
+        return clone(att);
+      },
+
+      getOutboxById: async (tenantId, outboxId) => {
+        const evt = this.outbox.get(outboxId);
+        if (!evt || evt.tenant_id !== tenantId) return null;
+        return clone(evt);
       },
 
       listOperationsForConversation: async (tenantId, conversationId) => {
@@ -1735,9 +1767,12 @@ export class InMemoryConversationStore implements ConversationStore {
         attemptId,
         outboxId,
         claim,
-        retryAfterIso,
+        retryAfterMs,
         errorCode,
       }) => {
+        if (!Number.isFinite(retryAfterMs) || retryAfterMs < 0) {
+          return false;
+        }
         const op = this.operations.get(operationId);
         const evt = this.outbox.get(outboxId);
         const attempt = this.operationAttempts.get(attemptId);
@@ -1802,13 +1837,14 @@ export class InMemoryConversationStore implements ConversationStore {
         }
 
         const ts = new Date(nowMs).toISOString();
+        const nextRunAt = new Date(nowMs + retryAfterMs).toISOString();
         op.status = "pending";
-        op.next_action_at = retryAfterIso;
+        op.next_action_at = nextRunAt;
         op.last_error_code = errorCode ?? "HTTP_429_NO_MUTATION";
         op.updated_at = ts;
 
         evt.status = "pending";
-        evt.next_run_at = retryAfterIso;
+        evt.next_run_at = nextRunAt;
         evt.lease_owner = null;
         evt.lease_expires_at = null;
         evt.last_error_code = errorCode ?? "HTTP_429_NO_MUTATION";
@@ -2064,6 +2100,193 @@ export class InMemoryConversationStore implements ConversationStore {
           return clone(evt);
         }
         return null;
+      },
+
+      claimOutboxLeaseOnly: async ({
+        tenantId,
+        workerId,
+        leaseDurationMs,
+      }): Promise<ClaimOutboxLeaseOnlyResult> => {
+        if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) {
+          throw new PersistenceInvariantError(
+            "leaseDurationMs must be a positive finite number"
+          );
+        }
+        const nowMs = this.nowFn().getTime();
+        const nowStr = new Date(nowMs).toISOString();
+        for (const evt of this.outbox.values()) {
+          if (evt.tenant_id !== tenantId || evt.kind !== "tms_operation") continue;
+          const isPendingDue =
+            evt.status === "pending" && Date.parse(evt.next_run_at) <= nowMs;
+          const isExpiredLease =
+            evt.status === "in_flight" &&
+            evt.lease_expires_at !== null &&
+            Date.parse(evt.lease_expires_at) <= nowMs;
+
+          if (!isPendingDue && !isExpiredLease) continue;
+
+          if (evt.attempts >= evt.max_attempts) {
+            // TX 1 updates ONLY the outbox row; never touches operation row.
+            evt.status = "dead_letter";
+            evt.last_error_code = "MAX_ATTEMPTS_EXHAUSTED";
+            evt.lease_owner = null;
+            evt.lease_expires_at = null;
+            evt.updated_at = nowStr;
+            return {
+              status: "max_attempts_exhausted",
+              outboxId: evt.id,
+              operationId: evt.operation_id ?? "",
+              conversationId: evt.conversation_id,
+            };
+          }
+
+          evt.status = "in_flight";
+          evt.attempts += 1;
+          evt.lease_owner = workerId;
+          evt.lease_token += 1;
+          evt.lease_expires_at = new Date(nowMs + leaseDurationMs).toISOString();
+          evt.updated_at = nowStr;
+          return { status: "claimed", outbox: clone(evt) };
+        }
+        return { status: "idle" };
+      },
+
+      recordAttemptExternalResult: async ({
+        tenantId,
+        attemptId,
+        operationId,
+        category,
+        httpStatus,
+        responseFingerprint,
+      }: {
+        tenantId: string;
+        attemptId: string;
+        operationId: string;
+        category: ExternalResultCategory;
+        httpStatus: number | null;
+        responseFingerprint: string | null;
+      }) => {
+        // Validate attempt, tenant, operation ownership, and dispatch intent BEFORE insert/duplicate/conflict logic.
+        const attempt = this.operationAttempts.get(attemptId);
+        if (!attempt || attempt.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Attempt not found for tenant");
+        }
+        if (attempt.operation_id !== operationId) {
+          throw new PersistenceInvariantError(
+            "Attempt does not belong to specified operation"
+          );
+        }
+        const op = this.operations.get(operationId);
+        if (!op || op.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Operation not found for tenant");
+        }
+        if (attempt.dispatch_intent_at === null) {
+          throw new PersistenceInvariantError(
+            "Cannot record external result before attempt dispatch intent is committed"
+          );
+        }
+
+        const key = `${tenantId}|${attemptId}`;
+        const existing = this.attemptExternalResults.get(key);
+        const ts = nowIso();
+        if (existing) {
+          if (
+            existing.operation_id === operationId &&
+            existing.category === category &&
+            existing.http_status === httpStatus &&
+            existing.response_fingerprint === responseFingerprint
+          ) {
+            return { result: "duplicate_idempotent" as const, record: clone(existing) };
+          }
+          // Conflicting write: preserve original immutable result and append idempotent conflict record.
+          const conflictId = `conflict:${tenantId}:${attemptId}:${category}:${httpStatus ?? "null"}:${responseFingerprint ?? "null"}`;
+          let conflict = this.externalResultConflicts.get(conflictId);
+          if (!conflict) {
+            conflict = {
+              conflict_id: conflictId,
+              attempt_id: attemptId,
+              operation_id: existing.operation_id,
+              tenant_id: tenantId,
+              existing_category: existing.category,
+              conflicting_category: category,
+              existing_http_status: existing.http_status,
+              conflicting_http_status: httpStatus,
+              error_code: "EXTERNAL_RESULT_CONFLICT",
+              observed_at: ts,
+              resolved_at: null,
+            };
+            this.externalResultConflicts.set(conflictId, conflict);
+          }
+          return {
+            result: "conflict_recorded" as const,
+            record: clone(existing),
+            conflict: clone(conflict),
+          };
+        }
+
+        const record: AttemptExternalResultRecord = {
+          event_id: `ext:${attemptId}`,
+          attempt_id: attemptId,
+          operation_id: operationId,
+          tenant_id: tenantId,
+          category,
+          http_status: httpStatus,
+          response_fingerprint: responseFingerprint,
+          observed_at: ts,
+        };
+        this.attemptExternalResults.set(key, record);
+        return { result: "inserted" as const, record: clone(record) };
+      },
+
+      getAttemptExternalResult: async (tenantId, attemptId) => {
+        const rec = this.attemptExternalResults.get(`${tenantId}|${attemptId}`);
+        return rec ? clone(rec) : null;
+      },
+
+      listUnresolvedExternalResultConflicts: async (tenantId) => {
+        const resolved = new Set<string>();
+        for (const r of this.externalResultConflictResolutions.values()) {
+          if (r.tenant_id === tenantId) {
+            resolved.add(r.conflict_id);
+          }
+        }
+        const out: AttemptExternalResultConflictRecord[] = [];
+        for (const c of this.externalResultConflicts.values()) {
+          if (c.tenant_id === tenantId && !resolved.has(c.conflict_id)) {
+            out.push(clone(c));
+          }
+        }
+        return out;
+      },
+
+      recordExternalResultConflictResolution: async ({
+        resolutionId,
+        conflictId,
+        tenantId,
+        resolution,
+        evidenceReference,
+        resolvedBy,
+      }) => {
+        const conflict = this.externalResultConflicts.get(conflictId);
+        if (!conflict || conflict.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Conflict record not found for tenant");
+        }
+        const key = `${tenantId}|${conflictId}`;
+        const existing = this.externalResultConflictResolutions.get(key);
+        if (existing) {
+          return { inserted: false, record: clone(existing) };
+        }
+        const record: AttemptExternalResultConflictResolutionRecord = {
+          resolution_id: resolutionId,
+          conflict_id: conflictId,
+          tenant_id: tenantId,
+          resolution,
+          evidence_reference: evidenceReference,
+          resolved_by: resolvedBy,
+          recorded_at: nowIso(),
+        };
+        this.externalResultConflictResolutions.set(key, record);
+        return { inserted: true, record: clone(record) };
       },
 
       completeOutboxEvent: async ({

@@ -481,6 +481,65 @@ export interface OperationAttemptRecord {
   error_code: string | null;
 }
 
+export type ExternalResultCategory =
+  | "http_2xx"
+  | "http_2xx_parse_error"
+  | "http_4xx"
+  | "http_429"
+  | "http_401_403"
+  | "http_408_409_5xx"
+  | "local_timeout"
+  | "network_error";
+
+export interface AttemptExternalResultRecord {
+  event_id: string;
+  attempt_id: string;
+  operation_id: string;
+  tenant_id: string;
+  category: ExternalResultCategory;
+  http_status: number | null;
+  response_fingerprint: string | null;
+  observed_at: string;
+}
+
+export interface AttemptExternalResultConflictResolutionRecord {
+  resolution_id: string;
+  conflict_id: string;
+  tenant_id: string;
+  resolution: "verified_applied" | "verified_not_applied" | "escalated";
+  evidence_reference: string | null;
+  resolved_by: "reconciliation_worker" | "ops_user";
+  recorded_at: string;
+}
+
+export interface AttemptExternalResultConflictRecord {
+  conflict_id: string;
+  attempt_id: string;
+  operation_id: string;
+  tenant_id: string;
+  existing_category: ExternalResultCategory;
+  conflicting_category: ExternalResultCategory;
+  existing_http_status: number | null;
+  conflicting_http_status: number | null;
+  error_code: string;
+  observed_at: string;
+  /** Deprecated projection; authoritative unresolved status is absence of a resolution record. */
+  resolved_at: string | null;
+}
+
+export type ClaimOutboxLeaseOnlyResult =
+  | { status: "idle" }
+  | {
+      status: "claimed";
+      outbox: OutboxEventRecord;
+    }
+  | {
+      status: "max_attempts_exhausted";
+      outboxId: string;
+      operationId: string;
+      conversationId: string;
+    };
+
 export interface OperationAttemptEventRecord {
   event_id: string;
   attempt_id: string;
@@ -575,6 +634,8 @@ export interface LeaseClaim {
 }
 
 export interface StoreTx {
+  /** Authoritative transaction clock (store injected clock in memory, clock_timestamp() in Postgres). */
+  getTrustedNow(): Promise<Date>;
   insertInboxEvent(
     event: InsertInboxEventInput
   ): Promise<{ inserted: boolean; record: InboxEventRecord }>;
@@ -676,11 +737,20 @@ export interface StoreTx {
     tmsVerified: boolean;
     errorCode?: string | null;
     disposition?: OperationalDisposition;
+    nextActionAt?: string | null;
   }): Promise<OperationRecord>;
   getOperation(
     tenantId: string,
     operationId: string
   ): Promise<OperationRecord | null>;
+  getOperationAttempt(
+    tenantId: string,
+    attemptId: string
+  ): Promise<OperationAttemptRecord | null>;
+  getOutboxById(
+    tenantId: string,
+    outboxId: string
+  ): Promise<OutboxEventRecord | null>;
   listOperationsForConversation(
     tenantId: string,
     conversationId: string
@@ -790,14 +860,14 @@ export interface StoreTx {
     tenantId: string,
     operationId: string
   ): Promise<OperationAttemptEventRecord[]>;
-  /** Confirmed no-mutation 429: both operation & outbox in_flight -> pending. */
+  /** Confirmed no-mutation 429: both operation & outbox in_flight -> pending using trusted store time + retryAfterMs. */
   applyRateLimitDeferral(params: {
     tenantId: string;
     operationId: string;
     attemptId: string;
     outboxId: string;
     claim: LeaseClaim;
-    retryAfterIso: string;
+    retryAfterMs: number;
     errorCode?: string | null;
   }): Promise<boolean>;
   /** Guarded blocked -> pending & dead_letter -> pending operator recovery. */
@@ -828,6 +898,45 @@ export interface StoreTx {
     workerId: string;
     leaseDurationMs: number;
   }): Promise<OutboxEventRecord | null>;
+  /**
+   * Stage 3C-3A deadlock-free TX 1 claim: locks/updates ONLY the outbox row
+   * without reading/locking/mutating the operation row.
+   */
+  claimOutboxLeaseOnly(params: {
+    tenantId: string;
+    workerId: string;
+    leaseDurationMs: number;
+  }): Promise<ClaimOutboxLeaseOnlyResult>;
+  recordAttemptExternalResult(params: {
+    tenantId: string;
+    attemptId: string;
+    operationId: string;
+    category: ExternalResultCategory;
+    httpStatus: number | null;
+    responseFingerprint: string | null;
+  }): Promise<{
+    result: "inserted" | "duplicate_idempotent" | "conflict_recorded";
+    record: AttemptExternalResultRecord;
+    conflict?: AttemptExternalResultConflictRecord;
+  }>;
+  getAttemptExternalResult(
+    tenantId: string,
+    attemptId: string
+  ): Promise<AttemptExternalResultRecord | null>;
+  listUnresolvedExternalResultConflicts(
+    tenantId: string
+  ): Promise<AttemptExternalResultConflictRecord[]>;
+  recordExternalResultConflictResolution(params: {
+    resolutionId: string;
+    conflictId: string;
+    tenantId: string;
+    resolution: AttemptExternalResultConflictResolutionRecord["resolution"];
+    evidenceReference: string | null;
+    resolvedBy: AttemptExternalResultConflictResolutionRecord["resolved_by"];
+  }): Promise<{
+    inserted: boolean;
+    record: AttemptExternalResultConflictResolutionRecord;
+  }>;
   completeOutboxEvent(params: {
     tenantId: string;
     outboxId: string;
