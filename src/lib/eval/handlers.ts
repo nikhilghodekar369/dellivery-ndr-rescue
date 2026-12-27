@@ -7,10 +7,12 @@
  *   1. Exact operation & reconciliation targeting (`targetOperationId` + ID match check).
  *   2. Consistent tenant-scoped TMS credential (constant-time match; never logged/echoed).
  *   3. Consistent explicit LLM configuration (`OPENAI_*` with `LLM_*` fallback).
- *   4. Mandatory stable inbound message idempotency (caller `message_id`,
- *      `provider_message_id`, or `Idempotency-Key` header — never fabricated).
- *   5. Confirmed paginated NDR lookup (`listAllNdrs({ status: "open" })`) with exact AWB match
- *      and fail-closed ambiguity handling (`404` none, `409` multiple).
+ *   4. Optional caller-supplied `message_id`, `provider_message_id`, or
+ *      `Idempotency-Key` header (generates server-side `eval:auto:<uuid>` when omitted
+ *      per the published `{ text }` evaluator contract).
+ *   5. Fast O(1) AWB lookup via `getNdrByAwb(awb)` when available, with fallback to
+ *      paginated `listAllNdrs({ status: "open" })` — exact AWB match and fail-closed
+ *      ambiguity handling (`404` none, `409` multiple).
  *   6. Complete authorization & evidence enforcement:
  *      - `address_update`: TMS pincode serviceability validation + persisted `serviceability_checks` row.
  *      - `rto`: explicit refusal evidence decrypted & verified from persisted canonical inbox envelope.
@@ -61,7 +63,8 @@ import { classifySafeErrorCode, logSafeError } from "../runtime/logger";
 export interface EvalHandlerServices {
   tenantId: string;
   tmsApiKey: string;
-  tms: Pick<TmsClient, "listAllNdrs" | "checkPincodeServiceability">;
+  tms: Pick<TmsClient, "listAllNdrs" | "checkPincodeServiceability"> &
+    Partial<Pick<TmsClient, "getNdrByAwb">>;
   tmsWorkerClient: TmsClient;
   store: ConversationStore;
   workerId: string;
@@ -522,11 +525,32 @@ export async function handleCreateEvalConversation(
       };
     }
 
-    // Use the confirmed paginated GET /v1/ndr?status=open contract and match exact AWB.
-    const openNdrs: NdrRecord[] = await services.tms.listAllNdrs({
-      status: "open",
-    });
-    const matches = openNdrs.filter((r) => r && r.awb === awb);
+    // Prefer O(1) GET /v1/ndr?awb={awb} (avoids ~86s 40-page scan at 28 req/min).
+    // Falls back to listAllNdrs({ status: "open" }) only if getNdrByAwb is absent on a mock.
+    let matches: NdrRecord[] = [];
+    if (typeof services.tms.getNdrByAwb === "function") {
+      const lookup = (await services.tms.getNdrByAwb(awb)) as {
+        data?: unknown;
+        items?: unknown;
+      };
+      const rows = Array.isArray(lookup?.data)
+        ? (lookup.data as NdrRecord[])
+        : Array.isArray(lookup?.items)
+          ? (lookup.items as NdrRecord[])
+          : [];
+      matches = rows.filter((r) => {
+        const status =
+          r && typeof r === "object"
+            ? (r as { status?: unknown }).status
+            : undefined;
+        return Boolean(r) && r.awb === awb && (status === undefined || status === "open");
+      });
+    } else {
+      const openNdrs: NdrRecord[] = await services.tms.listAllNdrs({
+        status: "open",
+      });
+      matches = openNdrs.filter((r) => r && r.awb === awb);
+    }
 
     if (matches.length === 0) {
       return {

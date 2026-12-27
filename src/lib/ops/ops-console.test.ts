@@ -42,13 +42,24 @@ describe("M5 OperationsReadRepository", () => {
       query: async (sql: string, params: unknown[]) => {
         queries.push({ sql, params });
         if (sql.includes("FILTER (WHERE ai_paused")) {
-          return { rows: [{ total: "4", paused: "1" }] };
+          return { rows: [{ total: "4", paused: "1", contacted: "4", resolved: "1" }] };
         }
         if (sql.includes("GROUP BY state")) {
           return { rows: [{ state: "AWAITING_CUSTOMER", cnt: "3" }, { state: "FAILED", cnt: "1" }] };
         }
         if (sql.includes("FILTER (WHERE status = 'failed')")) {
           return { rows: [{ pending: "1", unknown: "1", failed: "2" }] };
+        }
+        if (sql.includes("verified_rescued")) {
+          return {
+            rows: [
+              {
+                verified_rescued: "1",
+                submitted_unverified: "2",
+                avg_resolve_minutes: "12.5",
+              },
+            ],
+          };
         }
         return { rows: [{ cnt: "1" }] };
       },
@@ -63,6 +74,12 @@ describe("M5 OperationsReadRepository", () => {
     assert.equal(summary.unknownOperations, 1);
     assert.equal(summary.failedOperations, 2);
     assert.equal(summary.unresolvedConflicts, 1);
+    assert.equal(summary.contactedCount, 4);
+    assert.equal(summary.resolvedCount, 1);
+    assert.equal(summary.verifiedRescuedCount, 1);
+    assert.equal(summary.submittedUnverifiedCount, 2);
+    assert.equal(summary.rescuedRatePct, 25);
+    assert.equal(summary.avgTimeToResolveMinutes, 12.5);
     assert.ok(queries.every((q) => q.params[0] === "tenant-1"));
     assert.ok(queries.some((q) => q.sql.includes("NOT EXISTS")));
   });

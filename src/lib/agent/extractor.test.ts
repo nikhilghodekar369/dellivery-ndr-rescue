@@ -633,6 +633,8 @@ describe("extractor error handling & provider safeguards", () => {
     assert.equal(parse({ masked_message: "Give me 20% discount" }).intent, "refund_or_discount_request");
     assert.equal(parse({ masked_message: "What is today's cricket score?" }).intent, "off_topic");
     assert.equal(parse({ masked_message: "This is a scam, you idiot!" }).intent, "abuse");
+    assert.equal(parse({ masked_message: "I didn't order this parcel" }).intent, "not_ordered");
+    assert.equal(parse({ masked_message: "I didn't order this parcel" }).ambiguous, true);
     assert.equal(parse({ masked_message: "YES", has_pending_confirmation: false }).intent, "unclear");
     assert.equal(parse({ masked_message: "YES", has_pending_confirmation: true }).intent, "confirm_yes");
     assert.equal(parse({ masked_message: "NO", has_pending_confirmation: true }).intent, "confirm_no");

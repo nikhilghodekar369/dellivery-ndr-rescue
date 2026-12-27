@@ -1618,6 +1618,42 @@ describe("Evaluation API route-level integration", () => {
     );
     assert.equal(savedConv?.state, "CLOSED");
   });
+
+  it("uses O(1) getNdrByAwb lookup without scanning listAllNdrs when available", async () => {
+    const clk = makeFakeNow();
+    const store = new InMemoryConversationStore({ now: clk.now });
+    const ndr = makeNdr("AWB-FAST-1", "NDR-FAST-1", "CUSTOMER_NOT_REACHABLE");
+    const { services } = makeServices({
+      store,
+      ndrs: [ndr],
+      llmResponses: [],
+      clock: clk.now,
+    });
+    let listAllCalls = 0;
+    let byAwbCalls = 0;
+    const tmsOverride = {
+      ...services.tms,
+      getNdrByAwb: async (awb: string) => {
+        byAwbCalls += 1;
+        return { data: awb === "AWB-FAST-1" ? [ndr] : [] };
+      },
+      listAllNdrs: async () => {
+        listAllCalls += 1;
+        return [];
+      },
+    };
+    const res = await handleCreateEvalConversation(
+      postJson("http://localhost/api/eval/conversations", {
+        awb: "AWB-FAST-1",
+        tms_api_key: TENANT_TMS_KEY,
+      }),
+      () => ({ ...services, tms: tmsOverride }),
+      true
+    );
+    assert.equal(res.status, 200);
+    assert.equal(byAwbCalls, 1);
+    assert.equal(listAllCalls, 0);
+  });
 });
 
 // Keep crypto import used for lint cleanliness

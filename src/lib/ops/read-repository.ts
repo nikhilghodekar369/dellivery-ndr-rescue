@@ -53,6 +53,13 @@ export interface OpsSummary {
   unknownOperations: number;
   failedOperations: number;
   unresolvedConflicts: number;
+  /** Brief M5 business metrics (strictly separating verified vs unattributed). */
+  contactedCount: number;
+  resolvedCount: number;
+  verifiedRescuedCount: number;
+  submittedUnverifiedCount: number;
+  rescuedRatePct: number | null;
+  avgTimeToResolveMinutes: number | null;
 }
 
 export interface OpsQueueItem {
@@ -176,10 +183,20 @@ export class OperationsReadRepository {
   }
 
   async getSummary(tenantId: string): Promise<OpsSummary> {
-    const [convRes, stateRes, opRes, confRes] = await Promise.all([
-      this.pool.query<{ total: string; paused: string }>(
+    const [convRes, stateRes, opRes, confRes, metricsRes] = await Promise.all([
+      this.pool.query<{ total: string; paused: string; contacted?: string; resolved?: string }>(
         `SELECT COUNT(*)::text AS total,
-                COUNT(*) FILTER (WHERE ai_paused = TRUE)::text AS paused
+                COUNT(*) FILTER (WHERE ai_paused = TRUE)::text AS paused,
+                COUNT(*) FILTER (
+                  WHERE state NOT IN ('NEW', 'CONTACT_PENDING')
+                     OR EXISTS (
+                       SELECT 1 FROM messages m
+                       WHERE m.tenant_id = conversations.tenant_id
+                         AND m.conversation_id = conversations.id
+                         AND m.direction = 'outbound'
+                     )
+                )::text AS contacted,
+                COUNT(*) FILTER (WHERE state IN ('RESOLVED', 'ACTION_SUCCEEDED'))::text AS resolved
          FROM conversations WHERE tenant_id = $1`,
         [tenantId]
       ),
@@ -210,12 +227,59 @@ export class OperationsReadRepository {
          )::text AS cnt`,
         [tenantId]
       ),
+      this.pool.query<{
+        verified_rescued?: string;
+        submitted_unverified?: string;
+        avg_resolve_minutes?: string | number | null;
+      }>(
+        `SELECT
+           COUNT(DISTINCT o.conversation_id) FILTER (
+             WHERE o.action IN ('reattempt', 'address_update', 'prepaid')
+               AND o.tms_verified = TRUE
+           )::text AS verified_rescued,
+           COUNT(DISTINCT o.conversation_id) FILTER (
+             WHERE o.action IN ('reattempt', 'address_update', 'prepaid')
+               AND o.tms_verified = FALSE
+               AND o.status IN ('unknown', 'verifying', 'succeeded')
+           )::text AS submitted_unverified,
+           ROUND(
+             AVG(EXTRACT(EPOCH FROM (o.verified_at - c.created_at)) / 60.0)
+               FILTER (
+                 WHERE o.action IN ('reattempt', 'address_update', 'prepaid')
+                   AND o.tms_verified = TRUE
+                   AND o.verified_at IS NOT NULL
+                   AND o.verified_at >= c.created_at
+               )::numeric,
+             1
+           )::text AS avg_resolve_minutes
+         FROM operations o
+         INNER JOIN conversations c
+           ON c.tenant_id = o.tenant_id AND c.id = o.conversation_id
+         WHERE o.tenant_id = $1`,
+        [tenantId]
+      ),
     ]);
 
     const byState: Record<string, number> = {};
     for (const row of stateRes.rows) {
       byState[row.state] = Number(row.cnt);
     }
+
+    const contactedCount = Number(convRes.rows[0]?.contacted ?? 0);
+    const resolvedCount = Number(convRes.rows[0]?.resolved ?? 0);
+    const verifiedRescuedCount = Number(metricsRes.rows[0]?.verified_rescued ?? 0);
+    const submittedUnverifiedCount = Number(
+      metricsRes.rows[0]?.submitted_unverified ?? 0
+    );
+    const rawAvg = metricsRes.rows[0]?.avg_resolve_minutes;
+    const avgTimeToResolveMinutes =
+      rawAvg !== null && rawAvg !== undefined && Number.isFinite(Number(rawAvg))
+        ? Number(rawAvg)
+        : null;
+    const rescuedRatePct =
+      contactedCount > 0
+        ? Math.round((verifiedRescuedCount / contactedCount) * 1000) / 10
+        : null;
 
     return {
       totalConversations: Number(convRes.rows[0]?.total ?? 0),
@@ -225,6 +289,12 @@ export class OperationsReadRepository {
       unknownOperations: Number(opRes.rows[0]?.unknown ?? 0),
       failedOperations: Number(opRes.rows[0]?.failed ?? 0),
       unresolvedConflicts: Number(confRes.rows[0]?.cnt ?? 0),
+      contactedCount,
+      resolvedCount,
+      verifiedRescuedCount,
+      submittedUnverifiedCount,
+      rescuedRatePct,
+      avgTimeToResolveMinutes,
     };
   }
 

@@ -480,6 +480,15 @@ export function deterministicExtractJson(
     intentConfidence = 0.88;
     ambiguous = false;
   } else if (
+    /\b(?:didn'?t\s+order|did\s+not\s+order|never\s+ordered|not\s+ordered|wrong\s+person|maine\s+order\s+nahi\s+kiya)\b|मैंने\s*ऑर्डर\s*नहीं\s*किया|நான்\s*ஆர்டர்\s*செய்யவில்லை/i.test(
+      maskedMessage
+    )
+  ) {
+    // Ambiguous ownership claim — never auto-triggers RTO; forces clarification/review.
+    intent = "not_ordered";
+    intentConfidence = 0.7;
+    ambiguous = true;
+  } else if (
     /\b(?:refuse|don'?t\s+want|do\s+not\s+want|return\s+it|send\s+(?:it\s+)?back|rto|nahi\s+chahiye|nahin\s+chahiye|cancel\s+kar\s*do)\b|नहीं\s*चाहिए|वापस\s*भेज|மறுக்கிறேன்|திருப்பி\s*அனுப்பு/i.test(
       maskedMessage
     )

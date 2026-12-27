@@ -2,7 +2,7 @@
 
 PostgreSQL-backed, safety-first Non-Delivery Report (NDR) rescue agent with multilingual outreach/extraction (`en`, `hi`, `hinglish`, `ta`), deterministic authorization gates, idempotent Dellivery TMS write-back, fail-closed reconciliation, and a cookie-authenticated M5 Operations Console.
 
-> **Honesty & Status Notice:** See [docs/acceptance-matrix.md](./docs/acceptance-matrix.md) for the exact breakdown across **Implementation**, **Verification**, and **Demonstration**. Real TMS read-only probes (`M2.2`) and Wave 1 writes (`reattempt`, `payment-mode`, `address_update`) have been executed against the sandbox (`docs/stage-5c-wave1-results.md`), while **Wave 2** (`rto`, `opt_out`, proxy drop), **Stage 5D live LLM validation**, and the **G1 official 300-row benchmark fixture** remain pending/blocked.
+> **Honesty & Status Notice:** See [docs/acceptance-matrix.md](./docs/acceptance-matrix.md) for the exact breakdown across **Implementation**, **Verification**, and **Demonstration**. Real TMS read-only probes (`M2.2`), **Wave 1** (`reattempt`, `payment-mode`, `address_update`), **Wave 2** (`rto`, `opt_out`, controlled-proxy dropped-response `reattempt`), live Railway `YES` confirmation (`DLV72A4100004`), Tamil/Hindi native-script replies, and abuse/`no_promise`/`redirect` flows have all been verified against the sandbox (`docs/stage-5c-wave1-results.md`, `docs/stage-5c-wave2-results.md`). **Still pending/blocked:** live third-party LLM validation (`Stage 5D`, Gemini returned temporary `503`), the official 300-row **G1** benchmark fixture, TMS operation-correlation IDs (so writes stay `state_matches_unattributed` / `tms_verified: false`), and Bonus voice fallback.
 
 ---
 
@@ -54,14 +54,14 @@ PostgreSQL-backed, safety-first Non-Delivery Report (NDR) rescue agent with mult
 
 ### Evaluation Endpoints (`EVAL_ENDPOINTS_ENABLED=true` only)
 - `POST /api/eval/conversations` — `{ awb, tms_api_key }` → `{ conversation_id, messages: [{ text }] }`
-  - Matches exact AWB from paginated `GET /v1/ndr`; returns `404` if missing, `409` if ambiguous, `422` for unknown NDR reason code.
+  - Uses fast O(1) `GET /v1/ndr?awb={awb}` first (avoiding ~86s 40-page scans at 28 req/min), with fallback to paginated `listAllNdrs()`; returns `404` if missing, `409` if ambiguous, `422` for unknown NDR reason code.
 - `POST /api/eval/conversations/{id}/messages` — `{ text }` (optional `message_id`, `provider_message_id`, or `Idempotency-Key` header) → `{ messages: [{ text }] }`
   - Accepts the documented `{ "text": "..." }` contract directly by generating a server-side `eval:auto:<uuid>` ID when omitted (trade-off: transport-level duplicate HTTP retries are only deduplicated when a caller supplies an explicit ID/header; downstream single-use confirmation, `STOP` idempotency, and TMS `Idempotency-Key` guards remain enforced).
   - Enforces deterministic `STOP`, confirmation gate, pincode serviceability (`address_update`), explicit refusal evidence (`rto`), brand restrictions (`brand-config.ts`), exact-operation targeted dispatch/reconciliation, and never claims payment completed on `PREPAID_PENDING`.
 
 ### Operations Console APIs (cookie-only fail-closed auth; raw `Bearer` rejected)
 - `POST /api/ops/session` — `{ token }` → sets signed `HttpOnly`, `SameSite=Strict` session cookie (`DELETE` logs out)
-- `GET /api/ops/summary` — tenant-scoped KPIs (`totalConversations`, `aiPausedCount`, `pendingOperations`, `unknownOperations`, `failedOperations`, `unresolvedConflicts`)
+- `GET /api/ops/summary` — tenant-scoped business metrics (`contactedCount`, `resolvedCount`, `verifiedRescuedCount`, `submittedUnverifiedCount`, `rescuedRatePct`, `avgTimeToResolveMinutes` — strictly separating TMS-verified from unattributed outcomes) plus operational KPIs (`totalConversations`, `aiPausedCount`, `pendingOperations`, `unknownOperations`, `failedOperations`, `unresolvedConflicts`)
 - `GET /api/ops/queue` — parameterized search + filters (`q`, `state`, `opStatus`, `reason`, `limit`)
 - `GET /api/ops/cases/{id}` — tenant-scoped case details, server-side AEAD-decrypted & PII-masked transcripts, operations with `externalStateNote` (local pause vs TMS state), and chronological timeline
 - `POST /api/ops/cases/{id}/takeover` — CSRF same-origin validated, atomic human takeover (protects `OPTED_OUT` and terminal states; preserves already-dispatched operations as `unknown`/`needs_review` and returns `externalActionWarning` without claiming TMS cancellation)
@@ -91,10 +91,11 @@ PostgreSQL-backed, safety-first Non-Delivery Report (NDR) rescue agent with mult
 1. **TMS read-back lacks correlation & version fields:** `GET /v1/shipments/{awb}` returns no `idempotency_key`, `operation_id`, `request_id`, `source_version`, or `updated_at`. Reconciliation intentionally remains fail-closed (`status: "unknown"`, `tms_verified: false`) instead of fabricating `verified_applied`. See [docs/wave1-reconciliation-and-takeover-audit.md](./docs/wave1-reconciliation-and-takeover-audit.md).
 2. **Sandbox instability:** Live sandbox returned transient HTTP `500` errors on paginated NDR page 2 and on a read-only `GET /v1/shipments/DLV72A4100013` before succeeding on retry.
 3. **Human takeover cannot reverse external TMS actions:** Takeover pauses AI replies and unsent work locally; already-dispatched/accepted TMS actions stay `dispatched` / `unknown` with an explicit amber UI warning.
-4. **Pending approvals / missing external inputs:**
-   - Wave 2 live sandbox writes (`DLV72A4100006` RTO, `DLV72A4100007` opt-out, `DLV72A4100001` proxy-drop reattempt) await explicit approval.
-   - Stage 5D live multilingual LLM run awaits provider/model/spend-cap confirmation and local LLM credentials.
-   - Official 300-row G1 `sample_conversations.jsonl` fixture is not present in the repo (never fabricated).
+4. **Pending external dependencies / honest gaps:**
+   - Stage 5D live multilingual LLM validation hit a temporary Gemini `503 UNAVAILABLE` spike (conservative deterministic fallback is active on outages, incl. safe `not_ordered` → `ambiguous: true`).
+   - Official 300-row G1 `sample_conversations.jsonl` fixture is not present in the repo (`docs/g1-synthetic-baseline-report.json` is `officialBenchmark: false`).
+   - Outbound voice fallback (B1) is not implemented (no telephony provider configured).
+   - Long-term ingestion should move from synchronous AWB lookups to background incremental TMS sync.
 
 ---
 

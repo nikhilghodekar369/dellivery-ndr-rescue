@@ -10,6 +10,12 @@ interface OpsSummary {
   unknownOperations: number;
   failedOperations: number;
   unresolvedConflicts: number;
+  contactedCount?: number;
+  resolvedCount?: number;
+  verifiedRescuedCount?: number;
+  submittedUnverifiedCount?: number;
+  rescuedRatePct?: number | null;
+  avgTimeToResolveMinutes?: number | null;
 }
 
 interface OpsQueueItem {
@@ -423,6 +429,66 @@ export default function OpsDashboardPage() {
             <strong>Service Notice:</strong> {error}
           </div>
         )}
+
+        <section className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+              Contacted
+            </div>
+            <div className="mt-1 text-2xl font-semibold">
+              {summary?.contactedCount ?? "—"}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              Outreach sent or replied
+            </div>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+              Resolved (Verified)
+            </div>
+            <div className="mt-1 text-2xl font-semibold">
+              {summary?.resolvedCount ?? "—"}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              {summary?.submittedUnverifiedCount
+                ? `${summary.submittedUnverifiedCount} submitted unattributed`
+                : "Excludes unverified outcomes"}
+            </div>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+              Rescued % (Verified)
+            </div>
+            <div className="mt-1 text-2xl font-semibold">
+              {summary?.rescuedRatePct !== null &&
+              summary?.rescuedRatePct !== undefined
+                ? `${summary.rescuedRatePct.toFixed(1)}%`
+                : "—"}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              {summary
+                ? `${summary.verifiedRescuedCount ?? 0}/${summary.contactedCount ?? 0} verified`
+                : "TMS-verified only"}
+            </div>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+              Avg Time to Resolve
+            </div>
+            <div className="mt-1 text-2xl font-semibold">
+              {summary?.avgTimeToResolveMinutes !== null &&
+              summary?.avgTimeToResolveMinutes !== undefined
+                ? `${summary.avgTimeToResolveMinutes.toFixed(1)}m`
+                : "—"}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              {summary?.avgTimeToResolveMinutes !== null &&
+              summary?.avgTimeToResolveMinutes !== undefined
+                ? "Verified creation → TMS proof"
+                : "Awaiting TMS correlation proof"}
+            </div>
+          </div>
+        </section>
 
         <section className="grid grid-cols-2 gap-4 md:grid-cols-6">
           {[
