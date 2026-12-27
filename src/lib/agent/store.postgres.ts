@@ -1515,7 +1515,75 @@ export class PostgresConversationStore implements ConversationStore {
           throw new PersistenceInvariantError("Conversation not found for tenant");
         }
 
-        // Dedupe check via inbox uniqueness (serialized by conversation lock above)
+        // Pre-lock affected existing rows in strict Rev 4 canonical order before any
+        // slot 9 (inbox_events) read/write or dependent mutations:
+        // 1. provider_account_binding (locked above)
+        // 2. conversation (locked above)
+        // 3. operation -> 4. authorization -> 5. outbox -> 6. message -> 7. reminder -> 8. confirmation -> 9. inbox
+        const isStop =
+          stopClassification === "explicit_stop" || stopClassification === "ambiguous_stop";
+        if (isStop) {
+          // Rev 4 lock slot 3: operation
+          await client.query(
+            `SELECT id FROM operations
+             WHERE tenant_id = $1 AND conversation_id = $2
+             ORDER BY id
+             FOR UPDATE`,
+            [tenantId, conversationId]
+          );
+          // Rev 4 lock slot 4: authorization
+          await client.query(
+            `SELECT id FROM action_authorizations
+             WHERE tenant_id = $1 AND conversation_id = $2
+             ORDER BY id
+             FOR UPDATE`,
+            [tenantId, conversationId]
+          );
+          // Rev 4 lock slot 5: outbox
+          await client.query(
+            `SELECT id FROM outbox_events
+             WHERE tenant_id = $1 AND conversation_id = $2
+             ORDER BY id
+             FOR UPDATE`,
+            [tenantId, conversationId]
+          );
+          // Rev 4 lock slot 6: message (existing outbound rows subject to cancellation/suppression)
+          await client.query(
+            `SELECT id FROM messages
+             WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'outbound'
+             ORDER BY id
+             FOR UPDATE`,
+            [tenantId, conversationId]
+          );
+        }
+        // Rev 4 lock slot 7: reminder (eligible unsent reminders cancelled on every inbound reply)
+        await client.query(
+          `SELECT id FROM reminder_jobs
+           WHERE tenant_id = $1 AND conversation_id = $2
+             AND status NOT IN ('cancelled', 'sent')
+           ORDER BY id
+           FOR UPDATE`,
+          [tenantId, conversationId]
+        );
+        if (isStop) {
+          // Rev 4 lock slot 8: confirmation (+ associated refusal_evidence)
+          await client.query(
+            `SELECT id FROM pending_confirmations
+             WHERE tenant_id = $1 AND conversation_id = $2 AND status = 'active'
+             ORDER BY id
+             FOR UPDATE`,
+            [tenantId, conversationId]
+          );
+          await client.query(
+            `SELECT id FROM refusal_evidence
+             WHERE tenant_id = $1 AND conversation_id = $2 AND status = 'valid'
+             ORDER BY id
+             FOR UPDATE`,
+            [tenantId, conversationId]
+          );
+        }
+
+        // Rev 4 lock slot 9: inbox deduplication check (all higher-priority rows already locked)
         const existingRes = await client.query<InboxEventRow>(
           `SELECT * FROM inbox_events
            WHERE tenant_id = $1 AND provider_name = $2 AND provider_account_id = $3

@@ -291,6 +291,9 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       previous_state: null,
       reminder_count: 0,
       reminder_status: "none",
+      reminder_scheduled_at: null,
+      reminder_sent_at: null,
+      last_customer_reply_at: null,
       ai_paused: false,
       version: 1,
       last_processed_provider_sequence: null,
@@ -564,6 +567,9 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       previous_state: null,
       reminder_count: 0,
       reminder_status: "none",
+      reminder_scheduled_at: null,
+      reminder_sent_at: null,
+      last_customer_reply_at: null,
       ai_paused: false,
       version: 1,
       last_processed_provider_sequence: null,
@@ -715,5 +721,297 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
         assert.equal(stop.optOutOperationId, "op:optout:ib-b4");
       }
     });
+  });
+
+  it("acquires Rev 4 locks in strict canonical order before slot-9 inbox read/write on STOP", async () => {
+    const emptyHash =
+      "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+    const convRow = {
+      id: "c-lock",
+      tenant_id: "t-1",
+      ndr_id: "NDR-L",
+      awb: "AWB-L",
+      brand_id: "b-1",
+      reason_code: "UNAVAILABLE",
+      state: "WAITING_REPLY",
+      reminder_count: 0,
+      reminder_status: "none",
+      reminder_scheduled_at: null,
+      reminder_sent_at: null,
+      last_customer_reply_at: null,
+      ai_paused: false,
+      version: 1,
+      last_processed_provider_sequence: null,
+      last_processed_received_at: null,
+      created_at: new Date("2026-12-27T10:00:00.000Z"),
+      updated_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+    const inboxRow = {
+      id: "ib-lock",
+      tenant_id: "t-1",
+      conversation_id: "c-lock",
+      source: "customer_channel",
+      event_type: "customer_message",
+      canonical_event_id: "ev-lock",
+      provider_name: "whatsapp",
+      provider_account_id: "wa_a1",
+      payload_hash: "ph-lock",
+      event_payload_encrypted: "enc:stop",
+      provider_timestamp: null,
+      provider_sequence: null,
+      received_at: new Date("2026-12-27T10:00:00.000Z"),
+      processed_at: null,
+      processing_status: "received",
+      processing_owner: null,
+      processing_token: 0,
+      processing_lease_expires_at: null,
+      processing_attempts: 0,
+      max_processing_attempts: 3,
+      last_error_code: null,
+      next_retry_at: null,
+    };
+    const msgRow = {
+      id: "m-lock-in",
+      tenant_id: "t-1",
+      conversation_id: "c-lock",
+      direction: "inbound",
+      provider_name: "whatsapp",
+      provider_account_id: "wa_a1",
+      provider_conversation_id: "pconv-lock",
+      provider_message_id: "pm-lock-in",
+      raw_text_encrypted: "enc:STOP",
+      language: null,
+      delivery_status: null,
+      dispatch_authorized_at: null,
+      accepted_at: null,
+      delivered_at: null,
+      read_at: null,
+      suppressed_by_control: false,
+      last_error_code: null,
+      version: 1,
+      created_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+
+    const mock = makeMockPool((sql) => {
+      if (sql.includes("FROM provider_account_bindings")) {
+        return { rows: [{ tenant_id: "t-1", active: true }] };
+      }
+      if (sql.includes("FROM conversations") && sql.includes("FOR UPDATE")) {
+        return { rows: [convRow] };
+      }
+      if (sql.includes("FROM inbox_events")) return { rows: [] };
+      if (sql.includes("INSERT INTO inbox_events")) return { rows: [inboxRow] };
+      if (sql.includes("INSERT INTO messages")) return { rows: [msgRow] };
+      if (sql.includes("UPDATE conversations")) {
+        return { rows: [{ ...convRow, state: "OPTED_OUT", ai_paused: true, version: 2 }] };
+      }
+      if (sql.includes("SELECT id FROM operations") && sql.includes("action = 'opt_out'")) {
+        return { rows: [{ id: "op:existing-optout" }] };
+      }
+      return { rows: [] };
+    });
+
+    const store = new PostgresConversationStore(mock.pool, { retryDelayMs: () => 0 });
+    await store.withTransaction(async (tx) => {
+      const res = await tx.ingestInboundMessageWithControlAtomic({
+        tenantId: "t-1",
+        conversationId: "c-lock",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerConversationId: "pconv-lock",
+        inboxEventId: "ib-lock",
+        canonicalEventId: "ev-lock",
+        payloadHash: "ph-lock",
+        eventPayloadEncrypted: "enc:stop",
+        messageId: "m-lock-in",
+        providerMessageId: "pm-lock-in",
+        rawTextEncrypted: "enc:STOP",
+        stopClassification: "explicit_stop",
+        optOutEmptyPayloadEncrypted: "enc:{}",
+        optOutEmptyPayloadHash: emptyHash,
+      });
+      assert.equal(res.outcome, "ingested");
+      if (res.outcome === "ingested") {
+        // Reuses existing opt_out operation without inserting a duplicate
+        assert.equal(res.optOutOperationId, "op:existing-optout");
+      }
+    });
+
+    const forUpdateTables = mock.queries
+      .filter((c) => c.sql.includes("FOR UPDATE"))
+      .map((c) => c.sql.match(/FROM\s+(\w+)/)?.[1]);
+
+    assert.deepEqual(forUpdateTables, [
+      "provider_account_bindings",
+      "conversations",
+      "operations",
+      "action_authorizations",
+      "outbox_events",
+      "messages",
+      "reminder_jobs",
+      "pending_confirmations",
+      "refusal_evidence",
+    ]);
+
+    // No FOR UPDATE query may happen after the first slot-9 inbox_events query
+    const firstInboxIdx = mock.queries.findIndex((c) => c.sql.includes("inbox_events"));
+    const lastForUpdateIdx = mock.queries.reduce(
+      (acc, c, i) => (c.sql.includes("FOR UPDATE") ? i : acc),
+      -1
+    );
+    assert.ok(firstInboxIdx > lastForUpdateIdx, "all FOR UPDATE locks must precede inbox_events access");
+    assert.equal(
+      mock.queries.some((c) => c.sql.includes("INSERT INTO operations")),
+      false,
+      "repeated explicit STOP must reuse existing opt_out operation"
+    );
+  });
+
+  it("handles duplicate receipt idempotency, conflicting fingerprint, and legacy NULL account", async () => {
+    const existingReceipt = {
+      id: "r-dup",
+      tenant_id: "t-1",
+      provider_name: "whatsapp",
+      provider_account_id: null,
+      provider_receipt_id: "pr-dup",
+      provider_message_id: "pm-dup",
+      message_id: "m-dup",
+      status: "delivered",
+      failed_semantics: null,
+      payload_fingerprint: "fp-orig",
+      correlation_state: "matched",
+      occurred_at: null,
+      safe_error_code: null,
+      received_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+
+    const mock = makeMockPool((sql) => {
+      if (sql.includes("FROM delivery_receipts")) return { rows: [existingReceipt] };
+      return { rows: [] };
+    });
+
+    const store = new PostgresConversationStore(mock.pool, { retryDelayMs: () => 0 });
+    await store.withTransaction(async (tx) => {
+      const dup = await tx.recordDeliveryReceipt({
+        id: "r-dup-2",
+        tenantId: "t-1",
+        providerName: "whatsapp",
+        providerAccountId: null,
+        providerReceiptId: "pr-dup",
+        providerMessageId: "pm-dup",
+        status: "delivered",
+        payloadFingerprint: "fp-orig",
+      });
+      assert.equal(dup.result, "duplicate_idempotent");
+
+      const conf = await tx.recordDeliveryReceipt({
+        id: "r-dup-3",
+        tenantId: "t-1",
+        providerName: "whatsapp",
+        providerAccountId: null,
+        providerReceiptId: "pr-dup",
+        providerMessageId: "pm-dup",
+        status: "failed",
+        payloadFingerprint: "fp-different",
+      });
+      assert.equal(conf.result, "conflict");
+    });
+
+    assert.ok(
+      mock.queries.some((c) => c.sql.includes("IS NOT DISTINCT FROM")),
+      "receipt lookup must support legacy NULL provider_account_id"
+    );
+    assert.ok(
+      mock.queries.some((c) => c.sql.includes("INSERT INTO delivery_receipt_conflicts")),
+      "conflicting receipt fingerprint must persist conflict record"
+    );
+  });
+
+  it("rolls back transaction on intermediate write failure during inbound ingestion", async () => {
+    const convRow = {
+      id: "c-rb",
+      tenant_id: "t-1",
+      ndr_id: "NDR-RB",
+      awb: "AWB-RB",
+      brand_id: "b-1",
+      reason_code: "UNAVAILABLE",
+      state: "WAITING_REPLY",
+      reminder_count: 0,
+      reminder_status: "none",
+      reminder_scheduled_at: null,
+      reminder_sent_at: null,
+      last_customer_reply_at: null,
+      ai_paused: false,
+      version: 1,
+      created_at: new Date("2026-12-27T10:00:00.000Z"),
+      updated_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+    const mock = makeMockPool((sql) => {
+      if (sql.includes("FROM provider_account_bindings")) {
+        return { rows: [{ tenant_id: "t-1", active: true }] };
+      }
+      if (sql.includes("FROM conversations") && sql.includes("FOR UPDATE")) {
+        return { rows: [convRow] };
+      }
+      if (sql.includes("FROM inbox_events")) return { rows: [] };
+      if (sql.includes("INSERT INTO inbox_events")) {
+        return {
+          rows: [
+            {
+              id: "ib-rb",
+              tenant_id: "t-1",
+              conversation_id: "c-rb",
+              source: "customer_channel",
+              event_type: "customer_message",
+              canonical_event_id: "ev-rb",
+              provider_name: "whatsapp",
+              provider_account_id: "wa_a1",
+              payload_hash: "ph-rb",
+              event_payload_encrypted: "enc:hi",
+              provider_timestamp: null,
+              provider_sequence: null,
+              received_at: new Date("2026-12-27T10:00:00.000Z"),
+              processed_at: null,
+              processing_status: "received",
+              processing_owner: null,
+              processing_token: 0,
+              processing_lease_expires_at: null,
+              processing_attempts: 0,
+              max_processing_attempts: 3,
+              last_error_code: null,
+              next_retry_at: null,
+            },
+          ],
+        };
+      }
+      if (sql.includes("INSERT INTO messages")) {
+        throw new Error("simulated intermediate write failure");
+      }
+      return { rows: [] };
+    });
+
+    const store = new PostgresConversationStore(mock.pool, { retryDelayMs: () => 0 });
+    await assert.rejects(
+      () =>
+        store.withTransaction((tx) =>
+          tx.ingestInboundMessageWithControlAtomic({
+            tenantId: "t-1",
+            conversationId: "c-rb",
+            providerName: "whatsapp",
+            providerAccountId: "wa_a1",
+            providerConversationId: "pconv-rb",
+            inboxEventId: "ib-rb",
+            canonicalEventId: "ev-rb",
+            payloadHash: "ph-rb",
+            eventPayloadEncrypted: "enc:hi",
+            messageId: "m-rb",
+            providerMessageId: "pm-rb",
+            rawTextEncrypted: "enc:hi",
+            stopClassification: "none",
+          })
+        ),
+      /simulated intermediate write failure/
+    );
+    assert.ok(mock.queries.some((c) => c.sql === "ROLLBACK"));
   });
 });
