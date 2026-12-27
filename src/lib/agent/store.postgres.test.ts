@@ -378,4 +378,176 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       assert.equal(invalidated, 1);
     });
   });
+
+  it("handles Stage 4B-B3 inbox V2 outcomes, lease fencing, messages, and integrity conflict audit", async () => {
+    const inboxRow = {
+      id: "ib-1",
+      tenant_id: "t-1",
+      conversation_id: "c-1",
+      source: "customer_channel",
+      event_type: "customer_message",
+      canonical_event_id: "ev-1",
+      provider_name: "whatsapp",
+      provider_account_id: "wa_a1",
+      payload_hash: "ph-orig",
+      event_payload_encrypted: "enc:orig",
+      provider_timestamp: null,
+      provider_sequence: 1,
+      received_at: new Date("2026-12-27T10:00:00.000Z"),
+      processed_at: null,
+      processing_status: "received",
+      processing_owner: null,
+      processing_token: 0,
+      processing_lease_expires_at: null,
+      processing_attempts: 0,
+      max_processing_attempts: 3,
+      last_error_code: null,
+      next_retry_at: null,
+    };
+    const conflictRow = {
+      id: "mic:ib-conf",
+      tenant_id: "t-1",
+      provider_name: "whatsapp",
+      provider_account_id: "wa_a1",
+      event_type: "customer_message",
+      canonical_event_id: "ev-1",
+      original_inbox_event_id: "ib-1",
+      conflicting_event_id: "ib-conf",
+      original_fingerprint: "ph-orig",
+      conflicting_fingerprint: "ph-tampered",
+      conflicting_payload_encrypted: "enc:tampered",
+      detected_at: new Date("2026-12-27T10:00:00.000Z"),
+      resolution_status: "unresolved",
+      resolved_by: null,
+      resolved_at: null,
+      resolution_note: null,
+    };
+    const msgRow = {
+      id: "m-1",
+      tenant_id: "t-1",
+      conversation_id: "c-1",
+      direction: "inbound",
+      provider_name: "whatsapp",
+      provider_account_id: "wa_a1",
+      provider_conversation_id: "pconv-1",
+      provider_message_id: "pm-1",
+      raw_text_encrypted: "enc:hi",
+      language: null,
+      delivery_status: null,
+      dispatch_authorized_at: null,
+      accepted_at: null,
+      delivered_at: null,
+      read_at: null,
+      suppressed_by_control: false,
+      last_error_code: null,
+      version: 1,
+      created_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+
+    const mock = makeMockPool((sql) => {
+      if (sql.includes("FROM provider_account_bindings")) {
+        return { rows: [{ tenant_id: "t-1", active: true }] };
+      }
+      if (sql.includes("INSERT INTO inbox_events") && sql.includes("DO NOTHING")) {
+        return { rows: [] }; // simulate unique conflict
+      }
+      if (sql.includes("SELECT * FROM inbox_events") && sql.includes("canonical_event_id")) {
+        return { rows: [inboxRow] };
+      }
+      if (sql.includes("SELECT * FROM message_integrity_conflicts")) {
+        return { rows: [conflictRow] };
+      }
+      if (sql.includes("UPDATE message_integrity_conflicts")) {
+        return {
+          rows: [{ ...conflictRow, resolution_status: "resolved_keep_original", resolved_by: "ops-1", resolved_at: conflictRow.detected_at, resolution_note: "verified" }],
+        };
+      }
+      if (sql.includes("INSERT INTO message_integrity_conflict_audits")) {
+        return { rows: [] };
+      }
+      if (sql.includes("UPDATE inbox_events") && sql.includes("processing_token = processing_token + 1")) {
+        return { rows: [{ ...inboxRow, processing_status: "processing", processing_owner: "w1", processing_token: 1 }] };
+      }
+      if (sql.includes("UPDATE inbox_events") && sql.includes("RETURNING id")) {
+        return { rows: [{ id: "ib-1" }] };
+      }
+      if (sql.includes("INSERT INTO messages")) {
+        return { rows: [msgRow] };
+      }
+      if (sql.includes("FROM messages")) {
+        return { rows: [msgRow] };
+      }
+      return { rows: [] };
+    });
+
+    const store = new PostgresConversationStore(mock.pool, { retryDelayMs: () => 0 });
+    await store.withTransaction(async (tx) => {
+      const conf = await tx.insertInboxEventV2({
+        id: "ib-conf",
+        tenant_id: "t-1",
+        conversation_id: "c-1",
+        source: "customer_channel",
+        event_type: "customer_message",
+        canonical_event_id: "ev-1",
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        payload_hash: "ph-tampered",
+        event_payload_encrypted: "enc:tampered",
+        received_at: "2026-12-27T10:00:00.000Z",
+      });
+      assert.equal(conf.outcome, "integrity_conflict");
+
+      const resolved = await tx.resolveMessageIntegrityConflict({
+        tenantId: "t-1",
+        conflictId: "mic:ib-conf",
+        resolutionStatus: "resolved_keep_original",
+        resolvedBy: "ops-1",
+        resolutionNote: "verified",
+      });
+      assert.equal(resolved.resolution_status, "resolved_keep_original");
+
+      const claimed = await tx.claimInboxEvent({
+        tenantId: "t-1",
+        inboxEventId: "ib-1",
+        workerId: "w1",
+        leaseDurationMs: 5_000,
+      });
+      assert.equal(claimed?.processing_token, 1);
+
+      const renewed = await tx.renewInboxEventClaim({
+        tenantId: "t-1",
+        inboxEventId: "ib-1",
+        claim: { workerId: "w1", leaseToken: 1 },
+        leaseDurationMs: 5_000,
+      });
+      assert.equal(renewed, true);
+
+      const msg = await tx.appendMessage({
+        id: "m-1",
+        tenant_id: "t-1",
+        conversation_id: "c-1",
+        direction: "inbound",
+        provider_message_id: "pm-1",
+        provider_name: "whatsapp",
+        provider_account_id: "wa_a1",
+        provider_conversation_id: "pconv-1",
+        raw_text_encrypted: "enc:hi",
+      });
+      assert.equal(msg.inserted, true);
+
+      // Inbound message with null provider_message_id rejected before SQL
+      await assert.rejects(
+        () =>
+          tx.appendMessage({
+            id: "m-bad",
+            tenant_id: "t-1",
+            conversation_id: "c-1",
+            direction: "inbound",
+            provider_message_id: null,
+            raw_text_encrypted: "enc:bad",
+          }),
+        PersistenceInvariantError
+      );
+    });
+  });
 });
