@@ -1098,7 +1098,7 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
           entities: {},
           question_text: "Confirm RTO?",
           status: "active",
-          expires_at: "2026-12-27T10:00:00Z",
+          expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
         });
         await tx.insertInboxEvent({
           id: `inb-src-${id}`,
@@ -1456,7 +1456,7 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
           entities: {},
           question_text: "Confirm RTO?",
           status: "active",
-          expires_at: "2026-12-27T10:00:00Z",
+          expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
         });
         await tx.insertInboxEvent({
           id: `inb-${cid}`,
