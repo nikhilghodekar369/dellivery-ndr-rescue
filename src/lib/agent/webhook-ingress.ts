@@ -414,9 +414,19 @@ export async function resolveWebhookTenantAndConversation(
 export const CANONICAL_EMPTY_OPTOUT_SHA256 =
   "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"; // sha256("{}")
 
+export interface EncryptPayloadContext {
+  tenantId: string;
+  table: "inbox_events" | "messages";
+  column: "event_payload_encrypted" | "raw_text_encrypted";
+  recordId: string;
+}
+
 export interface PersistInboundWebhookDeps {
   store: ConversationStore;
-  encryptPayload: (plaintext: string) => Promise<string> | string;
+  encryptPayload: (
+    plaintext: string,
+    context?: EncryptPayloadContext
+  ) => Promise<string> | string;
   /** Pre-encrypted canonical empty `{}` payload for explicit STOP opt_out operations. */
   optOutEmptyPayloadEncrypted: string;
   /** Must equal `sha256("{}")` (`CANONICAL_EMPTY_OPTOUT_SHA256`). */
@@ -522,14 +532,25 @@ export async function persistInboundWebhookEvent(
   let eventPayloadEncrypted: string;
   let rawTextEncrypted: string;
   try {
-    rawTextEncrypted = await deps.encryptPayload(event.plaintext);
+    rawTextEncrypted = await deps.encryptPayload(event.plaintext, {
+      tenantId: routing.tenantId,
+      table: "messages",
+      column: "raw_text_encrypted",
+      recordId: event.messageId,
+    });
     eventPayloadEncrypted = await deps.encryptPayload(
       JSON.stringify({
         canonicalEventId: event.canonicalEventId,
         providerMessageId: event.providerMessageId,
         providerConversationId: routing.providerConversationId,
         plaintext: event.plaintext,
-      })
+      }),
+      {
+        tenantId: routing.tenantId,
+        table: "inbox_events",
+        column: "event_payload_encrypted",
+        recordId: event.inboxEventId,
+      }
     );
   } catch {
     return { ok: false, status: 500, errorCode: "PERSISTENCE_ERROR" };

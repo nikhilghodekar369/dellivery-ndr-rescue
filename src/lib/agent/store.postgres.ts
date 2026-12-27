@@ -1936,9 +1936,10 @@ export class PostgresConversationStore implements ConversationStore {
           id: string;
           conversation_id: string | null;
           event_type: string;
+          canonical_event_id: string;
           event_payload_encrypted: string;
         }>(
-          `SELECT id, conversation_id, event_type, event_payload_encrypted FROM inbox_events
+          `SELECT id, conversation_id, event_type, canonical_event_id, event_payload_encrypted FROM inbox_events
            WHERE tenant_id = $1 AND id = $2`,
           [rec.tenant_id, rec.source_inbox_event_id]
         );
