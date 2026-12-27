@@ -1028,4 +1028,166 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
     );
     assert.ok(mock.queries.some((c) => c.sql === "ROLLBACK"));
   });
+
+  it("handles Stage 4B-C1 confirmed operation atomicity, outbox leasing, and fencing", async () => {
+    const now = new Date("2026-12-27T10:00:00.000Z");
+    const convRow = {
+      id: "c-c1",
+      tenant_id: "t-1",
+      ndr_id: "NDR-C1",
+      awb: "AWB-C1",
+      brand_id: "b-1",
+      reason_code: "UNAVAILABLE",
+      state: "AWAITING_CONFIRMATION",
+      reminder_count: 0,
+      reminder_status: "none",
+      reminder_scheduled_at: null,
+      reminder_sent_at: null,
+      last_customer_reply_at: null,
+      ai_paused: false,
+      version: 3,
+      last_processed_provider_sequence: null,
+      last_processed_received_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+    const authRow = {
+      id: "auth-c1",
+      tenant_id: "t-1",
+      conversation_id: "c-c1",
+      ndr_id: "NDR-C1",
+      shipment_id: "AWB-C1",
+      action: "reattempt",
+      status: "active",
+      source_event_id: "ev-c1",
+      initiated_by: "customer",
+      canonical_schema_version: "tms-payload-v1",
+      normalized_payload_hash: "hash-c1",
+      conversation_version: 3,
+      expires_at: null,
+      created_at: now,
+    };
+    const opRow = {
+      id: "op-c1",
+      tenant_id: "t-1",
+      conversation_id: "c-c1",
+      shipment_id: "AWB-C1",
+      action: "reattempt",
+      authorization_id: "auth-c1",
+      idempotency_key: "idem-c1",
+      canonical_schema_version: "tms-payload-v1",
+      normalized_payload_hash: "hash-c1",
+      request_payload_encrypted: "enc:{}",
+      request_payload_hash: "hash-c1",
+      status: "pending",
+      disposition: "none",
+      suppressed_by_withdrawal: false,
+      first_dispatch_intent_at: null,
+      verification_status: "unverified",
+      tms_verified: false,
+      attempts: 0,
+      last_error_code: null,
+      next_action_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+    const outboxRow = {
+      id: "ob-c1",
+      tenant_id: "t-1",
+      conversation_id: "c-c1",
+      kind: "tms_operation",
+      operation_id: "op-c1",
+      message_id: null,
+      provider_idempotent: true,
+      status: "pending",
+      attempts: 0,
+      max_attempts: 5,
+      lease_owner: null,
+      lease_token: 0,
+      lease_expires_at: null,
+      next_run_at: now,
+      last_error_code: null,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const mock = makeMockPool((sql, params) => {
+      if (sql.includes("FROM conversations") && sql.includes("FOR UPDATE")) {
+        return { rows: [convRow] };
+      }
+      if (sql.includes("FROM action_authorizations") && sql.includes("FOR UPDATE")) {
+        return { rows: [authRow] };
+      }
+      if (sql.includes("UPDATE action_authorizations")) {
+        return { rows: [{ ...authRow, status: "consumed" }] };
+      }
+      if (sql.includes("INSERT INTO operations")) return { rows: [opRow] };
+      if (sql.includes("INSERT INTO outbox_events")) return { rows: [outboxRow] };
+      if (sql.includes("UPDATE conversations")) {
+        return { rows: [{ ...convRow, version: 4 }] };
+      }
+      if (sql.includes("FROM outbox_events") && sql.includes("SKIP LOCKED")) {
+        return { rows: [outboxRow] };
+      }
+      if (sql.includes("UPDATE outbox_events") && sql.includes("lease_owner = $3")) {
+        // Only lease_token === 1 matches
+        return { rows: [], rowCount: params?.[3] === 1 ? 1 : 0 };
+      }
+      if (sql.includes("UPDATE outbox_events") && sql.includes("SET status = 'in_flight'")) {
+        return { rows: [{ ...outboxRow, status: "in_flight", lease_owner: "w-1", lease_token: 1, attempts: 1 }] };
+      }
+      return { rows: [] };
+    });
+
+    const store = new PostgresConversationStore(mock.pool, { retryDelayMs: () => 0 });
+    await store.withTransaction(async (tx) => {
+      const created = await tx.createConfirmedOperationAtomic({
+        tenantId: "t-1",
+        conversationId: "c-c1",
+        authorizationId: "auth-c1",
+        expectedConversationVersion: 3,
+        operationId: "op-c1",
+        outboxId: "ob-c1",
+        timelineEventId: "tl-c1",
+        idempotencyKey: "idem-c1",
+        requestPayloadEncrypted: "enc:{}",
+        requestPayloadHash: "hash-c1",
+      });
+      assert.equal(created.authorization.status, "consumed");
+      assert.equal(created.operation.id, "op-c1");
+      assert.equal(created.outbox.id, "ob-c1");
+      assert.equal(created.conversation.version, 4);
+
+      const claimed = await tx.claimOutboxLeaseOnly({
+        tenantId: "t-1",
+        workerId: "w-1",
+        leaseDurationMs: 30_000,
+      });
+      assert.equal(claimed.status, "claimed");
+
+      const stale = await tx.completeOutboxEvent({
+        tenantId: "t-1",
+        outboxId: "ob-c1",
+        claim: { workerId: "w-1", leaseToken: 99 },
+        newStatus: "sent",
+      });
+      assert.equal(stale, false);
+
+      const ok = await tx.completeOutboxEvent({
+        tenantId: "t-1",
+        outboxId: "ob-c1",
+        claim: { workerId: "w-1", leaseToken: 1 },
+        newStatus: "sent",
+      });
+      assert.equal(ok, true);
+    });
+
+    const convLockIdx = mock.queries.findIndex(
+      (c) => c.sql.includes("FROM conversations") && c.sql.includes("FOR UPDATE")
+    );
+    const authLockIdx = mock.queries.findIndex(
+      (c) => c.sql.includes("FROM action_authorizations") && c.sql.includes("FOR UPDATE")
+    );
+    assert.ok(convLockIdx >= 0 && authLockIdx > convLockIdx, "conversation lock must precede authorization lock");
+  });
 });

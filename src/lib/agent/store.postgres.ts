@@ -1911,24 +1911,638 @@ export class PostgresConversationStore implements ConversationStore {
       },
 
       // ---------------------------------------------------------------------
-      // Remaining StoreTx methods — implemented in Stage 4B-C
+      // Stage 4B-C1: Refusal evidence, serviceability, authorizations,
+      // operations CRUD, and outbox_events enqueue/claim/complete
       // ---------------------------------------------------------------------
-      recordRefusalEvidence: notImplemented("recordRefusalEvidence"),
-      getValidRefusalEvidence: notImplemented("getValidRefusalEvidence"),
-      invalidateRefusalEvidence: notImplemented("invalidateRefusalEvidence"),
-      createOperation: notImplemented("createOperation"),
+      recordRefusalEvidence: async (rec) => {
+        const srcRes = await client.query<{
+          id: string;
+          conversation_id: string | null;
+          event_payload_encrypted: string;
+        }>(
+          `SELECT id, conversation_id, event_payload_encrypted FROM inbox_events
+           WHERE tenant_id = $1 AND id = $2`,
+          [rec.tenant_id, rec.source_inbox_event_id]
+        );
+        const src = srcRes.rows[0];
+        if (!src || src.conversation_id !== rec.conversation_id) {
+          throw new PersistenceInvariantError(
+            "Refusal evidence source inbox event not found or belongs to another conversation"
+          );
+        }
+        try {
+          const res = await client.query<Record<string, unknown>>(
+            `INSERT INTO refusal_evidence (
+               id, tenant_id, conversation_id, confirmation_generation,
+               source_inbox_event_id, validation_rule_id, explicit_refusal, status
+             ) VALUES ($1,$2,$3,$4,$5,'explicit_refusal_v1',TRUE,'valid')
+             RETURNING *`,
+            [
+              rec.id,
+              rec.tenant_id,
+              rec.conversation_id,
+              rec.confirmation_generation,
+              rec.source_inbox_event_id,
+            ]
+          );
+          const row = res.rows[0];
+          return {
+            id: String(row.id),
+            tenant_id: String(row.tenant_id),
+            conversation_id: String(row.conversation_id),
+            confirmation_generation: Number(row.confirmation_generation),
+            source_inbox_event_id: String(row.source_inbox_event_id),
+            validation_rule_id: String(row.validation_rule_id ?? "explicit_refusal_v1"),
+            explicit_refusal: Boolean(row.explicit_refusal ?? true),
+            status: row.status as "valid" | "invalidated",
+            created_at: toIso((row.created_at ?? new Date()) as string | Date),
+          };
+        } catch (err) {
+          if (getPgErrorCode(err) === "23505") {
+            throw new PersistenceInvariantError(
+              "Valid refusal evidence already exists for this confirmation generation"
+            );
+          }
+          throw err;
+        }
+      },
+
+      getValidRefusalEvidence: async (tenantId, conversationId, confirmationGeneration) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT * FROM refusal_evidence
+           WHERE tenant_id = $1 AND conversation_id = $2
+             AND confirmation_generation = $3 AND status = 'valid'
+           LIMIT 1`,
+          [tenantId, conversationId, confirmationGeneration]
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        return {
+          id: String(row.id),
+          tenant_id: String(row.tenant_id),
+          conversation_id: String(row.conversation_id),
+          confirmation_generation: Number(row.confirmation_generation),
+          source_inbox_event_id: String(row.source_inbox_event_id),
+          validation_rule_id: String(row.validation_rule_id ?? "explicit_refusal_v1"),
+          explicit_refusal: Boolean(row.explicit_refusal ?? true),
+          status: row.status as "valid" | "invalidated",
+          created_at: toIso((row.created_at ?? new Date()) as string | Date),
+        };
+      },
+
+      invalidateRefusalEvidence: async (tenantId, conversationId) => {
+        const res = await client.query(
+          `UPDATE refusal_evidence
+           SET status = 'invalidated'
+           WHERE tenant_id = $1 AND conversation_id = $2 AND status = 'valid'`,
+          [tenantId, conversationId]
+        );
+        return res.rowCount ?? 0;
+      },
+
+      createServiceabilityCheck: async (rec) => {
+        const res = await client.query<Record<string, unknown>>(
+          `INSERT INTO serviceability_checks (
+             id, tenant_id, conversation_id, shipment_id, pincode, serviceable,
+             checked_at, expires_at, source_version
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           RETURNING *`,
+          [
+            rec.id,
+            rec.tenant_id,
+            rec.conversation_id,
+            rec.shipment_id,
+            rec.pincode,
+            rec.serviceable,
+            rec.checked_at,
+            rec.expires_at,
+            rec.source_version,
+          ]
+        );
+        const row = res.rows[0];
+        return {
+          id: String(row.id),
+          tenant_id: String(row.tenant_id),
+          conversation_id: String(row.conversation_id),
+          shipment_id: String(row.shipment_id),
+          pincode: String(row.pincode),
+          serviceable: Boolean(row.serviceable),
+          checked_at: toIso(row.checked_at as string | Date),
+          expires_at: toIso(row.expires_at as string | Date),
+          source_version: String(row.source_version),
+        };
+      },
+
+      getServiceabilityCheck: async (tenantId, checkId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT * FROM serviceability_checks WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, checkId]
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        return {
+          id: String(row.id),
+          tenant_id: String(row.tenant_id),
+          conversation_id: String(row.conversation_id),
+          shipment_id: String(row.shipment_id),
+          pincode: String(row.pincode),
+          serviceable: Boolean(row.serviceable),
+          checked_at: toIso(row.checked_at as string | Date),
+          expires_at: toIso(row.expires_at as string | Date),
+          source_version: String(row.source_version),
+        };
+      },
+
+      createAuthorizationSnapshot: async (rec) => {
+        const res = await client.query<Record<string, unknown>>(
+          `INSERT INTO action_authorizations (
+             id, tenant_id, conversation_id, ndr_id, shipment_id, action, status,
+             source_event_id, initiated_by, canonical_schema_version,
+             normalized_payload_hash, conversation_version, expires_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           RETURNING *`,
+          [
+            rec.id,
+            rec.tenant_id,
+            rec.conversation_id,
+            rec.ndr_id,
+            rec.shipment_id,
+            rec.action,
+            rec.status,
+            rec.source_event_id,
+            rec.initiated_by,
+            rec.canonical_schema_version,
+            rec.normalized_payload_hash,
+            rec.conversation_version,
+            rec.expires_at ?? null,
+          ]
+        );
+        const row = res.rows[0];
+        return {
+          ...rec,
+          id: String(row.id),
+          created_at: toIso(row.created_at as string | Date),
+        };
+      },
+
+      getAuthorizationSnapshot: async (tenantId, authorizationId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT * FROM action_authorizations WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, authorizationId]
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        return {
+          ...row,
+          created_at: toIso(row.created_at as string | Date),
+          expires_at: toIsoOrNull(row.expires_at as string | Date | null),
+        } as unknown as Awaited<ReturnType<StoreTx["getAuthorizationSnapshot"]>>;
+      },
+
+      createOperation: async (op) => {
+        try {
+          const res = await client.query<Record<string, unknown>>(
+            `INSERT INTO operations (
+               id, tenant_id, conversation_id, shipment_id, action, authorization_id,
+               idempotency_key, canonical_schema_version, normalized_payload_hash,
+               request_payload_encrypted, request_payload_hash, status, disposition,
+               suppressed_by_withdrawal, verification_status, tms_verified, attempts,
+               last_error_code, next_action_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+             RETURNING *`,
+            [
+              op.id,
+              op.tenant_id,
+              op.conversation_id,
+              op.shipment_id,
+              op.action,
+              op.authorization_id ?? null,
+              op.idempotency_key,
+              op.canonical_schema_version ?? null,
+              op.normalized_payload_hash ?? null,
+              op.request_payload_encrypted,
+              op.request_payload_hash ?? null,
+              op.status,
+              op.disposition ?? "none",
+              op.suppressed_by_withdrawal ?? false,
+              op.verification_status ?? "unverified",
+              op.tms_verified ?? false,
+              op.attempts ?? 0,
+              op.last_error_code ?? null,
+              op.next_action_at ?? null,
+            ]
+          );
+          const row = res.rows[0];
+          return {
+            ...row,
+            created_at: toIso(row.created_at as string | Date),
+            updated_at: toIso(row.updated_at as string | Date),
+            first_dispatch_intent_at: toIsoOrNull(row.first_dispatch_intent_at as string | Date | null),
+            next_action_at: toIsoOrNull(row.next_action_at as string | Date | null),
+          } as unknown as Awaited<ReturnType<StoreTx["createOperation"]>>;
+        } catch (err) {
+          if (getPgErrorCode(err) === "23505") {
+            throw new PersistenceInvariantError("Duplicate operation identity or idempotency key");
+          }
+          throw err;
+        }
+      },
+
+      getOperation: async (tenantId, operationId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operations WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, operationId]
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        return {
+          ...row,
+          created_at: toIso(row.created_at as string | Date),
+          updated_at: toIso(row.updated_at as string | Date),
+          first_dispatch_intent_at: toIsoOrNull(row.first_dispatch_intent_at as string | Date | null),
+          next_action_at: toIsoOrNull(row.next_action_at as string | Date | null),
+        } as unknown as Awaited<ReturnType<StoreTx["getOperation"]>>;
+      },
+
+      listOperationsForConversation: async (tenantId, conversationId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT * FROM operations
+           WHERE tenant_id = $1 AND conversation_id = $2
+           ORDER BY created_at ASC, id ASC`,
+          [tenantId, conversationId]
+        );
+        return res.rows.map((row) => ({
+          ...row,
+          created_at: toIso(row.created_at as string | Date),
+          updated_at: toIso(row.updated_at as string | Date),
+          first_dispatch_intent_at: toIsoOrNull(row.first_dispatch_intent_at as string | Date | null),
+          next_action_at: toIsoOrNull(row.next_action_at as string | Date | null),
+        })) as unknown as Awaited<ReturnType<StoreTx["listOperationsForConversation"]>>;
+      },
+
+      updateOperationStatus: async ({
+        tenantId,
+        operationId,
+        status,
+        tmsVerified,
+        errorCode,
+        disposition,
+        nextActionAt,
+      }) => {
+        const res = await client.query<Record<string, unknown>>(
+          `UPDATE operations
+           SET status = $3,
+               tms_verified = $4,
+               last_error_code = $5,
+               disposition = COALESCE($6, disposition),
+               next_action_at = $7,
+               updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2
+           RETURNING *`,
+          [
+            tenantId,
+            operationId,
+            status,
+            tmsVerified,
+            errorCode ?? null,
+            disposition ?? null,
+            nextActionAt ?? null,
+          ]
+        );
+        const row = res.rows[0];
+        if (!row) {
+          throw new PersistenceInvariantError("Operation not found for tenant");
+        }
+        return {
+          ...row,
+          created_at: toIso(row.created_at as string | Date),
+          updated_at: toIso(row.updated_at as string | Date),
+          first_dispatch_intent_at: toIsoOrNull(row.first_dispatch_intent_at as string | Date | null),
+          next_action_at: toIsoOrNull(row.next_action_at as string | Date | null),
+        } as unknown as Awaited<ReturnType<StoreTx["updateOperationStatus"]>>;
+      },
+
+      createConfirmedOperationAtomic: async ({
+        tenantId,
+        conversationId,
+        authorizationId,
+        expectedConversationVersion,
+        operationId,
+        outboxId,
+        timelineEventId,
+        idempotencyKey,
+        requestPayloadEncrypted,
+        requestPayloadHash,
+      }) => {
+        // Rev 4 lock slot 2: conversation
+        const convRes = await client.query<ConversationRow>(
+          `SELECT * FROM conversations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, conversationId]
+        );
+        const conv = convRes.rows[0];
+        if (!conv) {
+          throw new PersistenceInvariantError("Conversation not found for tenant");
+        }
+        if (conv.version !== expectedConversationVersion) {
+          throw new PersistenceInvariantError(
+            `Conversation version mismatch: expected ${expectedConversationVersion}, got ${conv.version}`
+          );
+        }
+
+        // Rev 4 lock slot 4: authorization
+        const authRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM action_authorizations
+           WHERE tenant_id = $1 AND id = $2 AND conversation_id = $3
+           FOR UPDATE`,
+          [tenantId, authorizationId, conversationId]
+        );
+        const auth = authRes.rows[0];
+        if (!auth) {
+          throw new PersistenceInvariantError("Authorization snapshot not found for conversation");
+        }
+        if (auth.status !== "active") {
+          throw new PersistenceInvariantError(
+            `Authorization snapshot is not active (status=${String(auth.status)})`
+          );
+        }
+        if (auth.expires_at) {
+          const clockRes = await client.query<{ now: Date }>(`SELECT clock_timestamp() AS now`);
+          const nowMs = new Date(clockRes.rows[0].now).getTime();
+          if (new Date(auth.expires_at as string | Date).getTime() <= nowMs) {
+            throw new PersistenceInvariantError("Authorization snapshot has expired");
+          }
+        }
+
+        const updAuth = await client.query<Record<string, unknown>>(
+          `UPDATE action_authorizations
+           SET status = 'consumed'
+           WHERE tenant_id = $1 AND id = $2 AND status = 'active'
+           RETURNING *`,
+          [tenantId, authorizationId]
+        );
+        const opRes = await client.query<Record<string, unknown>>(
+          `INSERT INTO operations (
+             id, tenant_id, conversation_id, shipment_id, action, authorization_id,
+             idempotency_key, canonical_schema_version, normalized_payload_hash,
+             request_payload_encrypted, request_payload_hash, status
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending')
+           RETURNING *`,
+          [
+            operationId,
+            tenantId,
+            conversationId,
+            String(auth.shipment_id),
+            String(auth.action),
+            authorizationId,
+            idempotencyKey,
+            auth.canonical_schema_version ?? null,
+            auth.normalized_payload_hash ?? null,
+            requestPayloadEncrypted,
+            requestPayloadHash,
+          ]
+        );
+        const obRes = await client.query<Record<string, unknown>>(
+          `INSERT INTO outbox_events (
+             id, tenant_id, conversation_id, kind, operation_id, message_id,
+             provider_idempotent, status, max_attempts, next_run_at
+           ) VALUES ($1,$2,$3,'tms_operation',$4,NULL,TRUE,'pending',5,clock_timestamp())
+           RETURNING *`,
+          [outboxId, tenantId, conversationId, operationId]
+        );
+        const updConv = await client.query<ConversationRow>(
+          `UPDATE conversations
+           SET version = version + 1, updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND id = $2
+           RETURNING *`,
+          [tenantId, conversationId]
+        );
+        await client.query(
+          `INSERT INTO timeline_events (id, tenant_id, conversation_id, awb, event_type, payload)
+           VALUES ($1,$2,$3,$4,'ACTION_PENDING',$5::jsonb)`,
+          [
+            timelineEventId,
+            tenantId,
+            conversationId,
+            String(auth.shipment_id),
+            JSON.stringify({
+              action: String(auth.action),
+              operation_id: operationId,
+              idempotency_key: idempotencyKey,
+            }),
+          ]
+        );
+
+        const opRow = opRes.rows[0];
+        const obRow = obRes.rows[0];
+        const authRow = updAuth.rows[0];
+        return {
+          authorization: {
+            ...authRow,
+            created_at: toIso(authRow.created_at as string | Date),
+            expires_at: toIsoOrNull(authRow.expires_at as string | Date | null),
+          },
+          operation: {
+            ...opRow,
+            created_at: toIso(opRow.created_at as string | Date),
+            updated_at: toIso(opRow.updated_at as string | Date),
+            first_dispatch_intent_at: toIsoOrNull(opRow.first_dispatch_intent_at as string | Date | null),
+            next_action_at: toIsoOrNull(opRow.next_action_at as string | Date | null),
+          },
+          outbox: {
+            ...obRow,
+            lease_expires_at: toIsoOrNull(obRow.lease_expires_at as string | Date | null),
+            next_run_at: toIso(obRow.next_run_at as string | Date),
+            created_at: toIso(obRow.created_at as string | Date),
+            updated_at: toIso(obRow.updated_at as string | Date),
+          },
+          conversation: mapConversation(updConv.rows[0]),
+        } as unknown as Awaited<ReturnType<StoreTx["createConfirmedOperationAtomic"]>>;
+      },
+
+      enqueueOutboxEvent: async (evt) => {
+        const res = await client.query<Record<string, unknown>>(
+          `INSERT INTO outbox_events (
+             id, tenant_id, conversation_id, kind, operation_id, message_id,
+             provider_idempotent, status, max_attempts, next_run_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+           RETURNING *`,
+          [
+            evt.id,
+            evt.tenant_id,
+            evt.conversation_id,
+            evt.kind,
+            evt.operation_id ?? null,
+            evt.message_id ?? null,
+            evt.provider_idempotent ?? false,
+            evt.status ?? "pending",
+            evt.max_attempts ?? 5,
+            evt.next_run_at,
+          ]
+        );
+        const row = res.rows[0];
+        return {
+          ...row,
+          lease_expires_at: toIsoOrNull(row.lease_expires_at as string | Date | null),
+          next_run_at: toIso(row.next_run_at as string | Date),
+          created_at: toIso(row.created_at as string | Date),
+          updated_at: toIso(row.updated_at as string | Date),
+        } as unknown as Awaited<ReturnType<StoreTx["enqueueOutboxEvent"]>>;
+      },
+
+      getOutboxById: async (tenantId, outboxId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT * FROM outbox_events WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, outboxId]
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        return {
+          ...row,
+          lease_expires_at: toIsoOrNull(row.lease_expires_at as string | Date | null),
+          next_run_at: toIso(row.next_run_at as string | Date),
+          created_at: toIso(row.created_at as string | Date),
+          updated_at: toIso(row.updated_at as string | Date),
+        } as unknown as Awaited<ReturnType<StoreTx["getOutboxById"]>>;
+      },
+
+      getOutboxForOperation: async (tenantId, operationId) => {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT * FROM outbox_events
+           WHERE tenant_id = $1 AND operation_id = $2
+           LIMIT 1`,
+          [tenantId, operationId]
+        );
+        const row = res.rows[0];
+        if (!row) return null;
+        return {
+          ...row,
+          lease_expires_at: toIsoOrNull(row.lease_expires_at as string | Date | null),
+          next_run_at: toIso(row.next_run_at as string | Date),
+          created_at: toIso(row.created_at as string | Date),
+          updated_at: toIso(row.updated_at as string | Date),
+        } as unknown as Awaited<ReturnType<StoreTx["getOutboxForOperation"]>>;
+      },
+
+      claimOutboxLeaseOnly: async ({ tenantId, workerId, leaseDurationMs }) => {
+        const candRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM outbox_events
+           WHERE tenant_id = $1
+             AND kind = 'tms_operation'
+             AND (
+               (status = 'pending' AND next_run_at <= clock_timestamp())
+               OR (status = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= clock_timestamp())
+             )
+           ORDER BY next_run_at ASC, id ASC
+           LIMIT 1
+           FOR UPDATE SKIP LOCKED`,
+          [tenantId]
+        );
+        const cand = candRes.rows[0];
+        if (!cand) {
+          return { status: "idle" as const };
+        }
+        const attempts = Number(cand.attempts ?? 0);
+        const maxAttempts = Number(cand.max_attempts ?? 5);
+        if (attempts >= maxAttempts) {
+          await client.query(
+            `UPDATE outbox_events
+             SET status = 'dead_letter', lease_owner = NULL, lease_expires_at = NULL,
+                 updated_at = clock_timestamp()
+             WHERE id = $1`,
+            [String(cand.id)]
+          );
+          return {
+            status: "max_attempts_exhausted" as const,
+            outboxId: String(cand.id),
+            operationId: String(cand.operation_id ?? ""),
+            conversationId: String(cand.conversation_id),
+          };
+        }
+        const updRes = await client.query<Record<string, unknown>>(
+          `UPDATE outbox_events
+           SET status = 'in_flight',
+               lease_owner = $2,
+               lease_token = lease_token + 1,
+               lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond'),
+               attempts = attempts + 1,
+               updated_at = clock_timestamp()
+           WHERE id = $1
+           RETURNING *`,
+          [String(cand.id), workerId, leaseDurationMs]
+        );
+        const row = updRes.rows[0];
+        return {
+          status: "claimed" as const,
+          outbox: {
+            ...row,
+            lease_expires_at: toIsoOrNull(row.lease_expires_at as string | Date | null),
+            next_run_at: toIso(row.next_run_at as string | Date),
+            created_at: toIso(row.created_at as string | Date),
+            updated_at: toIso(row.updated_at as string | Date),
+          },
+        } as unknown as Awaited<ReturnType<StoreTx["claimOutboxLeaseOnly"]>>;
+      },
+
+      claimNextOutboxEvent: async ({ tenantId, workerId, leaseDurationMs }) => {
+        const candRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM outbox_events
+           WHERE tenant_id = $1
+             AND (
+               (status = 'pending' AND next_run_at <= clock_timestamp())
+               OR (status = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= clock_timestamp())
+             )
+           ORDER BY next_run_at ASC, id ASC
+           LIMIT 1
+           FOR UPDATE SKIP LOCKED`,
+          [tenantId]
+        );
+        const cand = candRes.rows[0];
+        if (!cand) return null;
+        const updRes = await client.query<Record<string, unknown>>(
+          `UPDATE outbox_events
+           SET status = 'in_flight',
+               lease_owner = $2,
+               lease_token = lease_token + 1,
+               lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 millisecond'),
+               attempts = attempts + 1,
+               updated_at = clock_timestamp()
+           WHERE id = $1
+           RETURNING *`,
+          [String(cand.id), workerId, leaseDurationMs]
+        );
+        const row = updRes.rows[0];
+        return {
+          ...row,
+          lease_expires_at: toIsoOrNull(row.lease_expires_at as string | Date | null),
+          next_run_at: toIso(row.next_run_at as string | Date),
+          created_at: toIso(row.created_at as string | Date),
+          updated_at: toIso(row.updated_at as string | Date),
+        } as unknown as Awaited<ReturnType<StoreTx["claimNextOutboxEvent"]>>;
+      },
+
+      completeOutboxEvent: async ({ tenantId, outboxId, claim, newStatus, errorCode }) => {
+        const res = await client.query(
+          `UPDATE outbox_events
+           SET status = $5,
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               last_error_code = COALESCE($6, last_error_code),
+               updated_at = clock_timestamp()
+           WHERE tenant_id = $1
+             AND id = $2
+             AND status = 'in_flight'
+             AND lease_owner = $3
+             AND lease_token = $4`,
+          [tenantId, outboxId, claim.workerId, claim.leaseToken, newStatus, errorCode ?? null]
+        );
+        return (res.rowCount ?? 0) === 1;
+      },
+
+      // ---------------------------------------------------------------------
+      // Remaining StoreTx methods — implemented in Stage 4B-C2 / 4B-C3
+      // ---------------------------------------------------------------------
       recordOperationAttempt: notImplemented("recordOperationAttempt"),
-      updateOperationStatus: notImplemented("updateOperationStatus"),
-      getOperation: notImplemented("getOperation"),
       getOperationAttempt: notImplemented("getOperationAttempt"),
-      getOutboxById: notImplemented("getOutboxById"),
-      listOperationsForConversation: notImplemented("listOperationsForConversation"),
-      getOutboxForOperation: notImplemented("getOutboxForOperation"),
-      createServiceabilityCheck: notImplemented("createServiceabilityCheck"),
-      getServiceabilityCheck: notImplemented("getServiceabilityCheck"),
-      createAuthorizationSnapshot: notImplemented("createAuthorizationSnapshot"),
-      getAuthorizationSnapshot: notImplemented("getAuthorizationSnapshot"),
-      createConfirmedOperationAtomic: notImplemented("createConfirmedOperationAtomic"),
       handleStopForOperations: notImplemented("handleStopForOperations"),
       handleHumanTakeoverForOperations: notImplemented("handleHumanTakeoverForOperations"),
       createOperationAttempt: notImplemented("createOperationAttempt"),
@@ -1939,9 +2553,6 @@ export class PostgresConversationStore implements ConversationStore {
       applyRateLimitDeferral: notImplemented("applyRateLimitDeferral"),
       recoverBlockedOperation: notImplemented("recoverBlockedOperation"),
       retryUnknownOperation: notImplemented("retryUnknownOperation"),
-      enqueueOutboxEvent: notImplemented("enqueueOutboxEvent"),
-      claimNextOutboxEvent: notImplemented("claimNextOutboxEvent"),
-      claimOutboxLeaseOnly: notImplemented("claimOutboxLeaseOnly"),
       recordAttemptExternalResult: notImplemented("recordAttemptExternalResult"),
       getAttemptExternalResult: notImplemented("getAttemptExternalResult"),
       listUnresolvedExternalResultConflicts: notImplemented("listUnresolvedExternalResultConflicts"),
@@ -1954,7 +2565,6 @@ export class PostgresConversationStore implements ConversationStore {
       appendReadBackObservation: notImplemented("appendReadBackObservation"),
       listReadBackObservations: notImplemented("listReadBackObservations"),
       applyReconciliationResult: notImplemented("applyReconciliationResult"),
-      completeOutboxEvent: notImplemented("completeOutboxEvent"),
       reserveReminderJob: notImplemented("reserveReminderJob"),
       cancelReminderForConversation: notImplemented("cancelReminderForConversation"),
       claimNextReminderJob: notImplemented("claimNextReminderJob"),
