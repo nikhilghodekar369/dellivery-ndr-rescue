@@ -540,6 +540,90 @@ export type ClaimOutboxLeaseOnlyResult =
       conversationId: string;
     };
 
+export type ReconciliationStatus =
+  | "verification_pending"
+  | "verifying"
+  | "verified"
+  | "not_applied"
+  | "unknown"
+  | "needs_review"
+  | "preexisting_satisfied";
+
+export type EvidenceClassification =
+  | "verified_applied"
+  | "not_applied"
+  | "preexisting_satisfied"
+  | "state_matches_unattributed"
+  | "inconclusive"
+  | "conflicting";
+
+export interface ReconciliationJobRecord {
+  id: string;
+  tenant_id: string;
+  conversation_id: string;
+  operation_id: string;
+  source_attempt_id: string | null;
+  generation: number;
+  source_key: string;
+  status: ReconciliationStatus;
+  attempts: number;
+  read_attempts_started: number;
+  max_attempts: number;
+  next_run_at: string;
+  deadline_at: string;
+  lease_owner: string | null;
+  lease_token: number;
+  lease_expires_at: string | null;
+  last_error_code: string | null;
+  last_observation_id: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface ReadBackObservationRecord {
+  id: string;
+  tenant_id: string;
+  job_id: string;
+  job_generation: number;
+  operation_id: string;
+  source_attempt_id: string | null;
+  observation_key: string;
+  requested_at: string;
+  response_received_at: string;
+  source_updated_at: string | null;
+  source_version: string | null;
+  http_status: number | null;
+  transport_outcome:
+    | "http_2xx"
+    | "http_429"
+    | "http_5xx"
+    | "http_4xx"
+    | "local_timeout"
+    | "network_error"
+    | "parse_error"
+    | "malformed";
+  safe_error_code: string | null;
+  response_fingerprint: string;
+  capability_profile_version: string;
+  evidence_classification: EvidenceClassification;
+  evidence_codes: string[];
+  encrypted_evidence_projection: string | null;
+  created_at: string;
+}
+
+export type ClaimReconciliationLeaseResult =
+  | { status: "idle" }
+  | { status: "claimed"; job: ReconciliationJobRecord }
+  | {
+      status: "budget_exhausted";
+      jobId: string;
+      generation: number;
+      operationId: string;
+      conversationId: string;
+      reasonCode: "RECONCILIATION_DEADLINE_EXCEEDED" | "RECONCILIATION_MAX_ATTEMPTS";
+    };
+
 export interface OperationAttemptEventRecord {
   event_id: string;
   attempt_id: string;
@@ -937,6 +1021,82 @@ export interface StoreTx {
     inserted: boolean;
     record: AttemptExternalResultConflictResolutionRecord;
   }>;
+  // Stage 3C-3B reconciliation persistence primitives (additive only)
+  enqueueReconciliationJob(params: {
+    id: string;
+    tenantId: string;
+    conversationId: string;
+    operationId: string;
+    sourceAttemptId: string | null;
+    sourceKey: string;
+    maxAttempts?: number;
+    deadlineMs?: number;
+  }): Promise<{ inserted: boolean; job: ReconciliationJobRecord }>;
+  claimReconciliationLeaseOnly(params: {
+    tenantId: string;
+    workerId: string;
+    leaseDurationMs: number;
+  }): Promise<ClaimReconciliationLeaseResult>;
+  getReconciliationJob(
+    tenantId: string,
+    jobId: string
+  ): Promise<ReconciliationJobRecord | null>;
+  getReconciliationJobForOperation(
+    tenantId: string,
+    operationId: string
+  ): Promise<ReconciliationJobRecord | null>;
+  recordReadBackStart(params: {
+    tenantId: string;
+    jobId: string;
+    claim: LeaseClaim;
+  }): Promise<boolean>;
+  appendReadBackObservation(params: {
+    id: string;
+    tenantId: string;
+    jobId: string;
+    jobGeneration: number;
+    operationId: string;
+    sourceAttemptId: string | null;
+    observationKey: string;
+    requestedAt: string;
+    responseReceivedAt: string;
+    sourceUpdatedAt: string | null;
+    sourceVersion: string | null;
+    httpStatus: number | null;
+    transportOutcome: ReadBackObservationRecord["transport_outcome"];
+    safeErrorCode: string | null;
+    responseFingerprint: string;
+    capabilityProfileVersion: string;
+    evidenceClassification: EvidenceClassification;
+    evidenceCodes: string[];
+    encryptedEvidenceProjection: string | null;
+  }): Promise<{
+    result: "inserted" | "duplicate_idempotent" | "conflict";
+    record: ReadBackObservationRecord;
+  }>;
+  listReadBackObservations(
+    tenantId: string,
+    operationId: string
+  ): Promise<ReadBackObservationRecord[]>;
+  applyReconciliationResult(params: {
+    tenantId: string;
+    jobId: string;
+    operationId: string;
+    claim: LeaseClaim;
+    jobStatus: ReconciliationStatus;
+    observationId: string;
+    nextRunAt?: string | null;
+    errorCode?: string | null;
+    operationUpdate?: {
+      expectedStatus?: OperationStatus;
+      expectedUpdatedAt?: string;
+      status: OperationStatus;
+      verificationStatus: OperationVerificationStatus;
+      tmsVerified: boolean;
+      disposition?: OperationalDisposition;
+      nextActionAt?: string | null;
+    };
+  }): Promise<boolean>;
   completeOutboxEvent(params: {
     tenantId: string;
     outboxId: string;

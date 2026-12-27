@@ -898,6 +898,19 @@ export async function runSingleTmsExecutionStep(
       throw new Error("OUTBOX_COMPLETION_FAILED_ROLLBACK");
     }
 
+    // Stage 3C-3B hook: atomically enqueue a read-only reconciliation job
+    // for 2xx (verifying) and ambiguous (unknown) outcomes only.
+    if (target === "verifying" || target === "unknown") {
+      await tx.enqueueReconciliationJob({
+        id: `recon-${idGen()}`,
+        tenantId: tx2.tenantId,
+        conversationId: tx2.conversationId,
+        operationId: tx2.operationId,
+        sourceAttemptId: tx2.attemptId,
+        sourceKey: `operation:${tx2.operationId}:attempt:${tx2.attemptId}`,
+      });
+    }
+
     if (target === "failed" || target === "unknown") {
       await tx.appendTimelineEvent({
         id: `tl:${tx2.operationId}:attempt:${tx2.attemptId}:${target}`,

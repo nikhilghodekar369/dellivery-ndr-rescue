@@ -21,8 +21,13 @@ import {
   type AttemptExternalResultConflictResolutionRecord,
   type AttemptExternalResultRecord,
   type ClaimOutboxLeaseOnlyResult,
+  type ClaimReconciliationLeaseResult,
   type ConversationStore,
+  type EvidenceClassification,
   type ExternalResultCategory,
+  type ReadBackObservationRecord,
+  type ReconciliationJobRecord,
+  type ReconciliationStatus,
   type InboxClaimCompletionStatus,
   type InboxEventRecord,
   type InsertInboxEventInput,
@@ -66,6 +71,8 @@ export class InMemoryConversationStore implements ConversationStore {
   private attemptExternalResults = new Map<string, AttemptExternalResultRecord>();
   private externalResultConflicts = new Map<string, AttemptExternalResultConflictRecord>();
   private externalResultConflictResolutions = new Map<string, AttemptExternalResultConflictResolutionRecord>();
+  private reconciliationJobs = new Map<string, ReconciliationJobRecord>();
+  private readBackObservations = new Map<string, ReadBackObservationRecord>();
   private outbox = new Map<string, OutboxEventRecord>();
   private reminders = new Map<string, ReminderJobRecord>();
   private timeline: TimelineEventRecord[] = [];
@@ -104,6 +111,8 @@ export class InMemoryConversationStore implements ConversationStore {
       attemptExternalResults: clone(this.attemptExternalResults),
       externalResultConflicts: clone(this.externalResultConflicts),
       externalResultConflictResolutions: clone(this.externalResultConflictResolutions),
+      reconciliationJobs: clone(this.reconciliationJobs),
+      readBackObservations: clone(this.readBackObservations),
       outbox: clone(this.outbox),
       reminders: clone(this.reminders),
       timeline: clone(this.timeline),
@@ -125,6 +134,8 @@ export class InMemoryConversationStore implements ConversationStore {
       this.attemptExternalResults = snap.attemptExternalResults;
       this.externalResultConflicts = snap.externalResultConflicts;
       this.externalResultConflictResolutions = snap.externalResultConflictResolutions;
+      this.reconciliationJobs = snap.reconciliationJobs;
+      this.readBackObservations = snap.readBackObservations;
       this.outbox = snap.outbox;
       this.reminders = snap.reminders;
       this.timeline = snap.timeline;
@@ -2287,6 +2298,303 @@ export class InMemoryConversationStore implements ConversationStore {
         };
         this.externalResultConflictResolutions.set(key, record);
         return { inserted: true, record: clone(record) };
+      },
+
+      // -------------------------------------------------------------------
+      // Stage 3C-3B reconciliation persistence primitives (additive only)
+      // -------------------------------------------------------------------
+      enqueueReconciliationJob: async ({
+        id,
+        tenantId,
+        conversationId,
+        operationId,
+        sourceAttemptId,
+        sourceKey,
+        maxAttempts = 5,
+        deadlineMs = 24 * 60 * 60 * 1000,
+      }) => {
+        // Dedupe by source_key
+        for (const existing of this.reconciliationJobs.values()) {
+          if (existing.tenant_id === tenantId && existing.source_key === sourceKey) {
+            return { inserted: false, job: clone(existing) };
+          }
+        }
+        // Dedupe by active job for same tenant + operation (do not reset attempts/lease/deadline)
+        const ACTIVE = new Set<ReconciliationStatus>([
+          "verification_pending",
+          "verifying",
+          "unknown",
+        ]);
+        let maxGen = 0;
+        for (const existing of this.reconciliationJobs.values()) {
+          if (existing.tenant_id === tenantId && existing.operation_id === operationId) {
+            if (existing.generation > maxGen) maxGen = existing.generation;
+            if (ACTIVE.has(existing.status)) {
+              return { inserted: false, job: clone(existing) };
+            }
+          }
+        }
+        const nowMs = this.nowFn().getTime();
+        const ts = new Date(nowMs).toISOString();
+        const job: ReconciliationJobRecord = {
+          id,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          operation_id: operationId,
+          source_attempt_id: sourceAttemptId,
+          generation: maxGen + 1,
+          source_key: sourceKey,
+          status: "verification_pending",
+          attempts: 0,
+          read_attempts_started: 0,
+          max_attempts: maxAttempts,
+          next_run_at: ts,
+          deadline_at: new Date(nowMs + deadlineMs).toISOString(),
+          lease_owner: null,
+          lease_token: 0,
+          lease_expires_at: null,
+          last_error_code: null,
+          last_observation_id: null,
+          created_at: ts,
+          updated_at: ts,
+          completed_at: null,
+        };
+        this.reconciliationJobs.set(job.id, job);
+        return { inserted: true, job: clone(job) };
+      },
+
+      claimReconciliationLeaseOnly: async ({
+        tenantId,
+        workerId,
+        leaseDurationMs,
+      }): Promise<ClaimReconciliationLeaseResult> => {
+        if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) {
+          throw new PersistenceInvariantError(
+            "leaseDurationMs must be a positive finite number"
+          );
+        }
+        const nowMs = this.nowFn().getTime();
+        const nowStr = new Date(nowMs).toISOString();
+        for (const job of this.reconciliationJobs.values()) {
+          if (job.tenant_id !== tenantId) continue;
+          const isDue =
+            (job.status === "verification_pending" || job.status === "unknown") &&
+            Date.parse(job.next_run_at) <= nowMs;
+          const isExpiredLease =
+            job.status === "verifying" &&
+            job.lease_expires_at !== null &&
+            Date.parse(job.lease_expires_at) <= nowMs;
+
+          if (!isDue && !isExpiredLease) continue;
+
+          // Exhausted budget or deadline: TX 1 updates ONLY the job row.
+          if (
+            job.read_attempts_started >= job.max_attempts ||
+            Date.parse(job.deadline_at) <= nowMs
+          ) {
+            const reasonCode =
+              Date.parse(job.deadline_at) <= nowMs
+                ? ("RECONCILIATION_DEADLINE_EXCEEDED" as const)
+                : ("RECONCILIATION_MAX_ATTEMPTS" as const);
+            job.status = "needs_review";
+            job.last_error_code = reasonCode;
+            job.lease_owner = null;
+            job.lease_expires_at = null;
+            job.completed_at = nowStr;
+            job.updated_at = nowStr;
+            return {
+              status: "budget_exhausted",
+              jobId: job.id,
+              generation: job.generation,
+              operationId: job.operation_id,
+              conversationId: job.conversation_id,
+              reasonCode,
+            };
+          }
+
+          job.status = "verifying";
+          job.attempts += 1;
+          job.lease_owner = workerId;
+          job.lease_token += 1;
+          job.lease_expires_at = new Date(nowMs + leaseDurationMs).toISOString();
+          job.updated_at = nowStr;
+          return { status: "claimed", job: clone(job) };
+        }
+        return { status: "idle" };
+      },
+
+      getReconciliationJob: async (tenantId, jobId) => {
+        const j = this.reconciliationJobs.get(jobId);
+        return j && j.tenant_id === tenantId ? clone(j) : null;
+      },
+
+      getReconciliationJobForOperation: async (tenantId, operationId) => {
+        let best: ReconciliationJobRecord | null = null;
+        for (const j of this.reconciliationJobs.values()) {
+          if (j.tenant_id === tenantId && j.operation_id === operationId) {
+            if (!best || j.generation > best.generation) best = j;
+          }
+        }
+        return best ? clone(best) : null;
+      },
+
+      recordReadBackStart: async ({ tenantId, jobId, claim }) => {
+        const job = this.reconciliationJobs.get(jobId);
+        const nowMs = this.nowFn().getTime();
+        if (
+          !job ||
+          job.tenant_id !== tenantId ||
+          job.status !== "verifying" ||
+          job.lease_owner !== claim.workerId ||
+          job.lease_token !== claim.leaseToken ||
+          job.lease_expires_at === null ||
+          Date.parse(job.lease_expires_at) <= nowMs
+        ) {
+          return false;
+        }
+        job.read_attempts_started += 1;
+        job.updated_at = new Date(nowMs).toISOString();
+        return true;
+      },
+
+      appendReadBackObservation: async (input) => {
+        for (const existing of this.readBackObservations.values()) {
+          if (
+            existing.tenant_id === input.tenantId &&
+            existing.observation_key === input.observationKey
+          ) {
+            if (existing.response_fingerprint === input.responseFingerprint) {
+              return { result: "duplicate_idempotent" as const, record: clone(existing) };
+            }
+            return { result: "conflict" as const, record: clone(existing) };
+          }
+        }
+        const record: ReadBackObservationRecord = {
+          id: input.id,
+          tenant_id: input.tenantId,
+          job_id: input.jobId,
+          job_generation: input.jobGeneration,
+          operation_id: input.operationId,
+          source_attempt_id: input.sourceAttemptId,
+          observation_key: input.observationKey,
+          requested_at: input.requestedAt,
+          response_received_at: input.responseReceivedAt,
+          source_updated_at: input.sourceUpdatedAt,
+          source_version: input.sourceVersion,
+          http_status: input.httpStatus,
+          transport_outcome: input.transportOutcome,
+          safe_error_code: input.safeErrorCode,
+          response_fingerprint: input.responseFingerprint,
+          capability_profile_version: input.capabilityProfileVersion,
+          evidence_classification: input.evidenceClassification,
+          evidence_codes: [...input.evidenceCodes],
+          encrypted_evidence_projection: input.encryptedEvidenceProjection,
+          created_at: nowIso(),
+        };
+        this.readBackObservations.set(record.id, record);
+        return { result: "inserted" as const, record: clone(record) };
+      },
+
+      listReadBackObservations: async (tenantId, operationId) => {
+        const out: ReadBackObservationRecord[] = [];
+        for (const obs of this.readBackObservations.values()) {
+          if (obs.tenant_id === tenantId && obs.operation_id === operationId) {
+            out.push(clone(obs));
+          }
+        }
+        return out;
+      },
+
+      applyReconciliationResult: async ({
+        tenantId,
+        jobId,
+        operationId,
+        claim,
+        jobStatus,
+        observationId,
+        nextRunAt,
+        errorCode,
+        operationUpdate,
+      }) => {
+        const job = this.reconciliationJobs.get(jobId);
+        const op = this.operations.get(operationId);
+        const nowMs = this.nowFn().getTime();
+        const ts = new Date(nowMs).toISOString();
+        if (
+          !job ||
+          job.tenant_id !== tenantId ||
+          job.operation_id !== operationId ||
+          job.status !== "verifying" ||
+          job.lease_owner !== claim.workerId ||
+          job.lease_token !== claim.leaseToken ||
+          job.lease_expires_at === null ||
+          Date.parse(job.lease_expires_at) <= nowMs
+        ) {
+          return false;
+        }
+        if (!op || op.tenant_id !== tenantId) return false;
+
+        // Validate operation CAS and invariants BEFORE mutating either job or operation.
+        if (operationUpdate) {
+          if (operationUpdate.tmsVerified && operationUpdate.verificationStatus !== "verified") {
+            throw new PersistenceInvariantError(
+              "tms_verified=true requires verification_status='verified'"
+            );
+          }
+          if (
+            (operationUpdate.expectedStatus !== undefined &&
+              op.status !== operationUpdate.expectedStatus) ||
+            (operationUpdate.expectedUpdatedAt !== undefined &&
+              op.updated_at !== operationUpdate.expectedUpdatedAt)
+          ) {
+            return false;
+          }
+        }
+
+        // Terminal states are never reopened by automated reconciliation.
+        const isTerminal =
+          jobStatus === "verified" ||
+          jobStatus === "not_applied" ||
+          jobStatus === "preexisting_satisfied" ||
+          jobStatus === "needs_review";
+
+        job.status = jobStatus;
+        job.last_observation_id = observationId;
+        job.last_error_code = errorCode ?? null;
+        job.lease_owner = null;
+        job.lease_expires_at = null;
+        job.updated_at = ts;
+        if (nextRunAt !== undefined && nextRunAt !== null) {
+          job.next_run_at = nextRunAt;
+        }
+        if (isTerminal) {
+          job.completed_at = ts;
+        }
+
+        // Update operation conservatively; NEVER touch this.outbox or clear suppressed_by_withdrawal.
+        if (operationUpdate) {
+          if (
+            op.status !== "succeeded" &&
+            op.status !== "failed" &&
+            op.status !== "skipped" &&
+            op.status !== "cancelled"
+          ) {
+            op.status = operationUpdate.status;
+            op.verification_status = operationUpdate.verificationStatus;
+            op.tms_verified = operationUpdate.tmsVerified;
+            if (operationUpdate.tmsVerified) {
+              op.verified_at = ts;
+            }
+            if (operationUpdate.disposition !== undefined) {
+              op.disposition = operationUpdate.disposition;
+            }
+            if (operationUpdate.nextActionAt !== undefined) {
+              op.next_action_at = operationUpdate.nextActionAt;
+            }
+            op.updated_at = ts;
+          }
+        }
+        return true;
       },
 
       completeOutboxEvent: async ({
