@@ -550,4 +550,170 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       );
     });
   });
+
+  it("handles Stage 4B-B4 delivery receipts precedence and atomic explicit STOP ingestion", async () => {
+    const emptyHash = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+    const convRow = {
+      id: "c-b4",
+      tenant_id: "t-1",
+      ndr_id: "NDR-B4",
+      awb: "AWB-B4",
+      brand_id: "b-1",
+      reason_code: "CUSTOMER_NOT_REACHABLE",
+      state: "AWAITING_CUSTOMER",
+      previous_state: null,
+      reminder_count: 0,
+      reminder_status: "none",
+      ai_paused: false,
+      version: 1,
+      last_processed_provider_sequence: null,
+      last_processed_received_at: null,
+      created_at: new Date("2026-12-27T10:00:00.000Z"),
+      updated_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+    const msgRow = {
+      id: "m-b4-out",
+      tenant_id: "t-1",
+      conversation_id: "c-b4",
+      direction: "outbound",
+      provider_name: "whatsapp",
+      provider_account_id: "wa_a1",
+      provider_conversation_id: "pconv-b4",
+      provider_message_id: "pm-b4",
+      raw_text_encrypted: "enc:hi",
+      language: null,
+      delivery_status: "delivered",
+      dispatch_authorized_at: null,
+      accepted_at: null,
+      delivered_at: null,
+      read_at: null,
+      suppressed_by_control: false,
+      last_error_code: null,
+      version: 1,
+      created_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+    const receiptRow = {
+      id: "r-fail",
+      tenant_id: "t-1",
+      provider_name: "whatsapp",
+      provider_account_id: "wa_a1",
+      provider_receipt_id: "pr-fail",
+      provider_message_id: "pm-b4",
+      message_id: "m-b4-out",
+      status: "failed",
+      failed_semantics: "contradictory_or_ambiguous",
+      payload_fingerprint: "fp-fail",
+      correlation_state: "conflict",
+      occurred_at: null,
+      safe_error_code: null,
+      received_at: new Date("2026-12-27T10:00:00.000Z"),
+    };
+    const inboxRow = {
+      id: "ib-b4",
+      tenant_id: "t-1",
+      conversation_id: "c-b4",
+      source: "customer_channel",
+      event_type: "customer_message",
+      canonical_event_id: "ev-b4",
+      provider_name: "whatsapp",
+      provider_account_id: "wa_a1",
+      payload_hash: "ph-b4",
+      event_payload_encrypted: "enc:stop",
+      provider_timestamp: null,
+      provider_sequence: null,
+      received_at: new Date("2026-12-27T10:00:00.000Z"),
+      processed_at: null,
+      processing_status: "received",
+      processing_owner: null,
+      processing_token: 0,
+      processing_lease_expires_at: null,
+      processing_attempts: 0,
+      max_processing_attempts: 3,
+      last_error_code: null,
+      next_retry_at: null,
+    };
+
+    const mock = makeMockPool((sql) => {
+      if (sql.includes("FROM delivery_receipts")) return { rows: [] };
+      if (sql.includes("FROM messages") && sql.includes("FOR UPDATE")) return { rows: [msgRow] };
+      if (sql.includes("INSERT INTO delivery_receipts")) return { rows: [receiptRow] };
+      if (sql.includes("FROM provider_account_bindings")) {
+        return { rows: [{ tenant_id: "t-1", active: true }] };
+      }
+      if (sql.includes("FROM conversations") && sql.includes("FOR UPDATE")) {
+        return { rows: [convRow] };
+      }
+      if (sql.includes("FROM inbox_events")) return { rows: [] };
+      if (sql.includes("INSERT INTO inbox_events")) return { rows: [inboxRow] };
+      if (sql.includes("INSERT INTO messages")) return { rows: [{ ...msgRow, id: "m-b4-in", direction: "inbound" }] };
+      if (sql.includes("UPDATE conversations")) {
+        return { rows: [{ ...convRow, state: "OPTED_OUT", ai_paused: true, version: 2 }] };
+      }
+      if (sql.includes("SELECT id FROM operations")) return { rows: [] };
+      return { rows: [] };
+    });
+
+    const store = new PostgresConversationStore(mock.pool, { retryDelayMs: () => 0 });
+    await store.withTransaction(async (tx) => {
+      // delivered -> failed MUST return conflict
+      const rec = await tx.recordDeliveryReceipt({
+        id: "r-fail",
+        tenantId: "t-1",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerReceiptId: "pr-fail",
+        providerMessageId: "pm-b4",
+        status: "failed",
+        payloadFingerprint: "fp-fail",
+      });
+      assert.equal(rec.result, "conflict");
+
+      // Explicit STOP with wrong hash rejected before SQL
+      await assert.rejects(
+        () =>
+          tx.ingestInboundMessageWithControlAtomic({
+            tenantId: "t-1",
+            conversationId: "c-b4",
+            providerName: "whatsapp",
+            providerAccountId: "wa_a1",
+            providerConversationId: "pconv-b4",
+            inboxEventId: "ib-bad",
+            canonicalEventId: "ev-bad",
+            payloadHash: "ph-bad",
+            eventPayloadEncrypted: "enc:bad",
+            messageId: "m-bad",
+            providerMessageId: "pm-bad",
+            rawTextEncrypted: "enc:STOP",
+            stopClassification: "explicit_stop",
+            optOutEmptyPayloadEncrypted: "enc:{}",
+            optOutEmptyPayloadHash: "wrong-hash",
+          }),
+        PersistenceInvariantError
+      );
+
+      // Valid explicit STOP returns OPTED_OUT + optOutOperationId
+      const stop = await tx.ingestInboundMessageWithControlAtomic({
+        tenantId: "t-1",
+        conversationId: "c-b4",
+        providerName: "whatsapp",
+        providerAccountId: "wa_a1",
+        providerConversationId: "pconv-b4",
+        inboxEventId: "ib-b4",
+        canonicalEventId: "ev-b4",
+        payloadHash: "ph-b4",
+        eventPayloadEncrypted: "enc:stop",
+        messageId: "m-b4-in",
+        providerMessageId: "pm-b4-in",
+        rawTextEncrypted: "enc:STOP",
+        stopClassification: "explicit_stop",
+        optOutEmptyPayloadEncrypted: "enc:{}",
+        optOutEmptyPayloadHash: emptyHash,
+      });
+      assert.equal(stop.outcome, "ingested");
+      if (stop.outcome === "ingested") {
+        assert.equal(stop.conversation.state, "OPTED_OUT");
+        assert.equal(stop.optOutOperationId, "op:optout:ib-b4");
+      }
+    });
+  });
 });

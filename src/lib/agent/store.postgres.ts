@@ -26,6 +26,8 @@ import {
   PROVIDER_NAME_RE,
   type ConfirmationStatus,
   type ConversationStore,
+  type DeliveryReceiptConflictRecord,
+  type DeliveryReceiptStatus,
   type InboxEventRecord,
   type MessageIntegrityConflictAuditEvent,
   type MessageIntegrityConflictRecord,
@@ -33,6 +35,7 @@ import {
   type PendingConfirmationRecord,
   type PersistedConversation,
   type ProviderAccountBindingRecord,
+  type ProviderDeliveryReceiptRecord,
   type StoreTx,
 } from "./persistence-types";
 
@@ -301,6 +304,107 @@ function mapMessageIntegrityConflictAudit(
     resolved_at: toIso(row.resolved_at),
     resolution_note: row.resolution_note,
   };
+}
+
+interface DeliveryReceiptRow extends QueryResultRow {
+  id: string;
+  tenant_id: string;
+  provider_name: string;
+  provider_account_id: string | null;
+  provider_receipt_id: string;
+  provider_message_id: string;
+  message_id: string | null;
+  status: DeliveryReceiptStatus;
+  failed_semantics: "definitive_delivery_failure" | "contradictory_or_ambiguous" | null;
+  payload_fingerprint: string;
+  correlation_state: "matched" | "unmatched" | "conflict";
+  occurred_at: Date | string | null;
+  safe_error_code: string | null;
+  received_at: Date | string;
+}
+
+interface DeliveryReceiptConflictRow extends QueryResultRow {
+  id: string;
+  tenant_id: string;
+  provider_name: string;
+  provider_account_id: string | null;
+  provider_receipt_id: string;
+  original_fingerprint: string;
+  conflicting_fingerprint: string;
+  received_at: Date | string;
+}
+
+function mapDeliveryReceipt(row: DeliveryReceiptRow): ProviderDeliveryReceiptRecord {
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    provider_name: row.provider_name,
+    provider_account_id: row.provider_account_id,
+    provider_receipt_id: row.provider_receipt_id,
+    provider_message_id: row.provider_message_id,
+    message_id: row.message_id,
+    status: row.status,
+    failed_semantics: row.failed_semantics ?? undefined,
+    payload_fingerprint: row.payload_fingerprint,
+    correlation_state: row.correlation_state,
+    occurred_at: toIsoOrNull(row.occurred_at),
+    safe_error_code: row.safe_error_code,
+    received_at: toIso(row.received_at),
+  };
+}
+
+function mapDeliveryReceiptConflict(
+  row: DeliveryReceiptConflictRow
+): DeliveryReceiptConflictRecord {
+  return {
+    id: row.id,
+    tenant_id: row.tenant_id,
+    provider_name: row.provider_name,
+    provider_account_id: row.provider_account_id,
+    provider_receipt_id: row.provider_receipt_id,
+    original_fingerprint: row.original_fingerprint,
+    conflicting_fingerprint: row.conflicting_fingerprint,
+    received_at: toIso(row.received_at),
+  };
+}
+
+const CANONICAL_EMPTY_OPTOUT_SHA256 =
+  "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+
+function evaluateReceiptTransition(
+  current: string,
+  incoming: DeliveryReceiptStatus,
+  failedSemantics: "definitive_delivery_failure" | "contradictory_or_ambiguous" | null | undefined
+): "advance" | "preserve" | "conflict" {
+  if (
+    current === "pending" ||
+    current === "retry_pending" ||
+    current === "in_flight" ||
+    current === "unknown"
+  ) {
+    return "advance";
+  }
+  if (current === "accepted") {
+    if (incoming === "delivered" || incoming === "read") return "advance";
+    if (incoming === "failed") {
+      return failedSemantics === "definitive_delivery_failure" ? "advance" : "conflict";
+    }
+    return "preserve";
+  }
+  if (current === "delivered") {
+    if (incoming === "read") return "advance";
+    if (incoming === "failed") return "conflict";
+    return "preserve";
+  }
+  if (current === "read") {
+    return incoming === "failed" ? "conflict" : "preserve";
+  }
+  if (current === "failed") {
+    return incoming === "accepted" || incoming === "delivered" || incoming === "read"
+      ? "conflict"
+      : "preserve";
+  }
+  return "preserve";
 }
 
 function mapBindingMeta(
@@ -1178,9 +1282,547 @@ export class PostgresConversationStore implements ConversationStore {
       },
 
       // ---------------------------------------------------------------------
-      // Remaining StoreTx methods — implemented in Stages 4B-B4 .. 4B-C
+      // Stage 4B-B4: Delivery receipts & atomic inbound/control ingestion
       // ---------------------------------------------------------------------
-      ingestInboundMessageWithControlAtomic: notImplemented("ingestInboundMessageWithControlAtomic"),
+      recordDeliveryReceipt: async ({
+        id,
+        tenantId,
+        providerName,
+        providerAccountId,
+        providerReceiptId,
+        providerMessageId,
+        status,
+        failedSemantics,
+        payloadFingerprint,
+        occurredAt,
+        errorCode,
+      }) => {
+        const acctId = providerAccountId ?? null;
+        if (acctId !== null && !PROVIDER_ACCOUNT_ID_RE.test(acctId)) {
+          throw new PersistenceInvariantError("Invalid providerAccountId format");
+        }
+        const effectiveFailedSemantics =
+          status === "failed" ? failedSemantics ?? "contradictory_or_ambiguous" : null;
+
+        const existingRes = await client.query<DeliveryReceiptRow>(
+          `SELECT * FROM delivery_receipts
+           WHERE tenant_id = $1
+             AND provider_name = $2
+             AND provider_account_id IS NOT DISTINCT FROM $3
+             AND provider_receipt_id = $4`,
+          [tenantId, providerName, acctId, providerReceiptId]
+        );
+        const existing = existingRes.rows[0];
+        if (existing) {
+          if (existing.payload_fingerprint === payloadFingerprint) {
+            return { result: "duplicate_idempotent" as const, receipt: mapDeliveryReceipt(existing) };
+          }
+          await client.query(
+            `INSERT INTO delivery_receipt_conflicts (
+               id, tenant_id, provider_name, provider_account_id, provider_receipt_id,
+               original_fingerprint, conflicting_fingerprint
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+            [
+              `${id}:conflict`,
+              tenantId,
+              providerName,
+              acctId,
+              providerReceiptId,
+              existing.payload_fingerprint,
+              payloadFingerprint,
+            ]
+          );
+          return { result: "conflict" as const, receipt: mapDeliveryReceipt(existing) };
+        }
+
+        const msgRes = await client.query<MessageRow>(
+          `SELECT * FROM messages
+           WHERE tenant_id = $1
+             AND provider_name = $2
+             AND provider_account_id IS NOT DISTINCT FROM $3
+             AND provider_message_id = $4
+           FOR UPDATE`,
+          [tenantId, providerName, acctId, providerMessageId]
+        );
+        const matchedMsg = msgRes.rows[0];
+        let correlationState: "matched" | "unmatched" | "conflict" = matchedMsg
+          ? "matched"
+          : "unmatched";
+        let transition: "advance" | "preserve" | "conflict" = "preserve";
+
+        if (matchedMsg) {
+          transition = evaluateReceiptTransition(
+            matchedMsg.delivery_status ?? "pending",
+            status,
+            effectiveFailedSemantics
+          );
+          if (transition === "conflict") {
+            correlationState = "conflict";
+          }
+        }
+
+        const ins = await client.query<DeliveryReceiptRow>(
+          `INSERT INTO delivery_receipts (
+             id, tenant_id, provider_name, provider_account_id, provider_receipt_id,
+             provider_message_id, message_id, status, failed_semantics,
+             payload_fingerprint, correlation_state, occurred_at, safe_error_code
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           RETURNING *`,
+          [
+            id,
+            tenantId,
+            providerName,
+            acctId,
+            providerReceiptId,
+            providerMessageId,
+            matchedMsg?.id ?? null,
+            status,
+            effectiveFailedSemantics,
+            payloadFingerprint,
+            correlationState,
+            occurredAt ?? null,
+            errorCode ?? null,
+          ]
+        );
+        const receipt = mapDeliveryReceipt(ins.rows[0]);
+
+        if (!matchedMsg) {
+          return { result: "inserted_unmatched" as const, receipt };
+        }
+        if (transition === "advance") {
+          await client.query(
+            `UPDATE messages
+             SET delivery_status = $3,
+                 accepted_at = CASE WHEN $3 = 'accepted' THEN COALESCE(accepted_at, COALESCE($4::timestamptz, clock_timestamp())) ELSE accepted_at END,
+                 delivered_at = CASE WHEN $3 = 'delivered' THEN COALESCE($4::timestamptz, clock_timestamp()) ELSE delivered_at END,
+                 read_at = CASE WHEN $3 = 'read' THEN COALESCE($4::timestamptz, clock_timestamp()) ELSE read_at END,
+                 last_error_code = CASE WHEN $3 = 'failed' THEN $5 ELSE last_error_code END,
+                 version = version + 1
+             WHERE tenant_id = $1 AND id = $2`,
+            [tenantId, matchedMsg.id, status, occurredAt ?? null, errorCode ?? null]
+          );
+          return { result: "inserted_matched" as const, receipt };
+        }
+        if (transition === "conflict") {
+          await client.query(
+            `INSERT INTO delivery_receipt_conflicts (
+               id, tenant_id, provider_name, provider_account_id, provider_receipt_id,
+               original_fingerprint, conflicting_fingerprint
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+            [
+              `${id}:state_conflict`,
+              tenantId,
+              providerName,
+              acctId,
+              providerReceiptId,
+              matchedMsg.delivery_status ?? "pending",
+              status,
+            ]
+          );
+          return { result: "conflict" as const, receipt };
+        }
+        return { result: "inserted_matched" as const, receipt };
+      },
+
+      listUnmatchedDeliveryReceipts: async (tenantId, providerName) => {
+        const res = await client.query<DeliveryReceiptRow>(
+          `SELECT * FROM delivery_receipts
+           WHERE tenant_id = $1 AND provider_name = $2 AND correlation_state = 'unmatched'
+           ORDER BY received_at ASC`,
+          [tenantId, providerName]
+        );
+        return res.rows.map(mapDeliveryReceipt);
+      },
+
+      listDeliveryReceiptConflicts: async (tenantId, providerName) => {
+        const res = await client.query<DeliveryReceiptConflictRow>(
+          `SELECT * FROM delivery_receipt_conflicts
+           WHERE tenant_id = $1 AND ($2::text IS NULL OR provider_name = $2)
+           ORDER BY received_at ASC`,
+          [tenantId, providerName ?? null]
+        );
+        return res.rows.map(mapDeliveryReceiptConflict);
+      },
+
+      ingestInboundMessageWithControlAtomic: async ({
+        tenantId,
+        conversationId,
+        providerName,
+        providerAccountId,
+        providerConversationId,
+        inboxEventId,
+        canonicalEventId,
+        payloadHash,
+        eventPayloadEncrypted,
+        messageId,
+        providerMessageId,
+        rawTextEncrypted,
+        stopClassification,
+        optOutEmptyPayloadEncrypted,
+        optOutEmptyPayloadHash,
+        timelineEventId,
+      }) => {
+        if (
+          !tenantId.trim() ||
+          !conversationId.trim() ||
+          !providerConversationId.trim() ||
+          !inboxEventId.trim() ||
+          !canonicalEventId.trim() ||
+          !payloadHash.trim() ||
+          !messageId.trim() ||
+          !providerMessageId.trim()
+        ) {
+          throw new PersistenceInvariantError("Required inbound ingestion identifiers are missing");
+        }
+        if (!PROVIDER_NAME_RE.test(providerName) || !PROVIDER_ACCOUNT_ID_RE.test(providerAccountId)) {
+          throw new PersistenceInvariantError("Invalid providerName or providerAccountId");
+        }
+        if (stopClassification === "explicit_stop") {
+          if (!optOutEmptyPayloadEncrypted?.trim() || !optOutEmptyPayloadHash?.trim()) {
+            throw new PersistenceInvariantError(
+              "optOutEmptyPayloadEncrypted and optOutEmptyPayloadHash are required for explicit_stop"
+            );
+          }
+          if (optOutEmptyPayloadHash !== CANONICAL_EMPTY_OPTOUT_SHA256) {
+            throw new PersistenceInvariantError("optOutEmptyPayloadHash must equal sha256('{}')");
+          }
+        }
+
+        // Rev 4 lock slot 1: provider_account_binding
+        const bindRes = await client.query<{ tenant_id: string; active: boolean }>(
+          `SELECT tenant_id, active FROM provider_account_bindings
+           WHERE provider_name = $1 AND provider_account_id = $2
+           FOR UPDATE`,
+          [providerName, providerAccountId]
+        );
+        const binding = bindRes.rows[0];
+        if (!binding || binding.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError(
+            "Provider account binding not found or tenant/provider mismatch"
+          );
+        }
+        if (!binding.active) {
+          throw new PersistenceInvariantError("Provider account binding is inactive");
+        }
+
+        // Rev 4 lock slot 2: conversation
+        const convRes = await client.query<ConversationRow>(
+          `SELECT * FROM conversations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, conversationId]
+        );
+        const conv = convRes.rows[0];
+        if (!conv) {
+          throw new PersistenceInvariantError("Conversation not found for tenant");
+        }
+
+        // Dedupe check via inbox uniqueness (serialized by conversation lock above)
+        const existingRes = await client.query<InboxEventRow>(
+          `SELECT * FROM inbox_events
+           WHERE tenant_id = $1 AND provider_name = $2 AND provider_account_id = $3
+             AND event_type = 'customer_message' AND canonical_event_id = $4`,
+          [tenantId, providerName, providerAccountId, canonicalEventId]
+        );
+        const existing = existingRes.rows[0];
+        if (existing) {
+          if (existing.conversation_id !== conversationId) {
+            throw new ConversationRoutingConflictError(
+              "Duplicate canonical event ID associated with a different conversation"
+            );
+          }
+          if (existing.payload_hash === payloadHash) {
+            const linkRes = await client.query<{ message_id: string }>(
+              `SELECT message_id FROM inbox_event_messages
+               WHERE tenant_id = $1 AND inbox_event_id = $2`,
+              [tenantId, existing.id]
+            );
+            const linkedMsgId = linkRes.rows[0]?.message_id;
+            if (!linkedMsgId) {
+              throw new PersistenceInvariantError(
+                "Missing inbox-to-message association for duplicate canonical event"
+              );
+            }
+            const origMsgRes = await client.query<MessageRow>(
+              `SELECT * FROM messages WHERE tenant_id = $1 AND id = $2`,
+              [tenantId, linkedMsgId]
+            );
+            const origMsg = origMsgRes.rows[0];
+            if (!origMsg) {
+              throw new PersistenceInvariantError(
+                "Missing inbox-to-message association for duplicate canonical event"
+              );
+            }
+            if (
+              origMsg.tenant_id !== tenantId ||
+              origMsg.conversation_id !== conversationId ||
+              origMsg.provider_name !== providerName ||
+              (origMsg.provider_account_id ?? null) !== providerAccountId ||
+              origMsg.provider_conversation_id !== providerConversationId ||
+              origMsg.provider_message_id !== providerMessageId
+            ) {
+              throw new ConversationRoutingConflictError(
+                "Duplicate canonical event ID with mismatched provider conversation or message identity"
+              );
+            }
+            return { outcome: "duplicate_idempotent" as const, inboxEvent: mapInboxEvent(existing) };
+          }
+          const conflictId = `mic:${inboxEventId}`;
+          await client.query(
+            `INSERT INTO message_integrity_conflicts (
+               id, tenant_id, provider_name, provider_account_id, event_type,
+               canonical_event_id, original_inbox_event_id, conflicting_event_id,
+               original_fingerprint, conflicting_fingerprint, conflicting_payload_encrypted,
+               resolution_status
+             ) VALUES ($1,$2,$3,$4,'customer_message',$5,$6,$7,$8,$9,$10,'unresolved')
+             ON CONFLICT (tenant_id, provider_name, provider_account_id, event_type, canonical_event_id, conflicting_fingerprint)
+             DO NOTHING`,
+            [
+              conflictId,
+              tenantId,
+              providerName,
+              providerAccountId,
+              canonicalEventId,
+              existing.id,
+              inboxEventId,
+              existing.payload_hash,
+              payloadHash,
+              eventPayloadEncrypted,
+            ]
+          );
+          const confRes = await client.query<MessageIntegrityConflictRow>(
+            `SELECT * FROM message_integrity_conflicts
+             WHERE tenant_id = $1 AND provider_name = $2 AND provider_account_id = $3
+               AND event_type = 'customer_message' AND canonical_event_id = $4
+               AND conflicting_fingerprint = $5`,
+            [tenantId, providerName, providerAccountId, canonicalEventId, payloadHash]
+          );
+          return {
+            outcome: "integrity_conflict" as const,
+            original: mapInboxEvent(existing),
+            conflict: mapMessageIntegrityConflict(confRes.rows[0]),
+          };
+        }
+
+        // Insert inbox event, inbound message & explicit 1:1 association
+        const ibRes = await client.query<InboxEventRow>(
+          `INSERT INTO inbox_events (
+             id, tenant_id, conversation_id, source, event_type, canonical_event_id,
+             provider_name, provider_account_id, payload_hash, event_payload_encrypted,
+             processing_status
+           ) VALUES ($1,$2,$3,'customer_channel','customer_message',$4,$5,$6,$7,$8,'received')
+           RETURNING *`,
+          [
+            inboxEventId,
+            tenantId,
+            conversationId,
+            canonicalEventId,
+            providerName,
+            providerAccountId,
+            payloadHash,
+            eventPayloadEncrypted,
+          ]
+        );
+        const msgRes = await client.query<MessageRow>(
+          `INSERT INTO messages (
+             id, tenant_id, conversation_id, direction, provider_name, provider_account_id,
+             provider_conversation_id, provider_message_id, raw_text_encrypted
+           ) VALUES ($1,$2,$3,'inbound',$4,$5,$6,$7,$8)
+           RETURNING *`,
+          [
+            messageId,
+            tenantId,
+            conversationId,
+            providerName,
+            providerAccountId,
+            providerConversationId,
+            providerMessageId,
+            rawTextEncrypted,
+          ]
+        );
+        await client.query(
+          `INSERT INTO inbox_event_messages (inbox_event_id, tenant_id, message_id)
+           VALUES ($1,$2,$3)`,
+          [inboxEventId, tenantId, messageId]
+        );
+
+        // Cancel eligible unsent reminders
+        const remRes = await client.query<{ id: string }>(
+          `UPDATE reminder_jobs
+           SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp()
+           WHERE tenant_id = $1 AND conversation_id = $2
+             AND status NOT IN ('cancelled', 'sent')
+           RETURNING id`,
+          [tenantId, conversationId]
+        );
+        const cancelledReminderIds = remRes.rows.map((r) => r.id);
+
+        const cancelledOutboundMessageIds: string[] = [];
+        const suppressedInFlightMessageIds: string[] = [];
+        let invalidatedConfirmations = 0;
+        let invalidatedRefusalEvidence = 0;
+        let optOutOperationId: string | null = null;
+        let finalConv = conv;
+
+        if (stopClassification === "explicit_stop" || stopClassification === "ambiguous_stop") {
+          const cancelOutRes = await client.query<{ id: string }>(
+            `UPDATE messages
+             SET delivery_status = 'cancelled', suppressed_by_control = TRUE, version = version + 1
+             WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'outbound'
+               AND dispatch_authorized_at IS NULL
+               AND (delivery_status IS NULL OR delivery_status NOT IN ('accepted','delivered','read','cancelled','failed'))
+             RETURNING id`,
+            [tenantId, conversationId]
+          );
+          cancelledOutboundMessageIds.push(...cancelOutRes.rows.map((r) => r.id));
+
+          const suppOutRes = await client.query<{ id: string }>(
+            `UPDATE messages
+             SET suppressed_by_control = TRUE, version = version + 1
+             WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'outbound'
+               AND dispatch_authorized_at IS NOT NULL
+               AND (delivery_status IS NULL OR delivery_status NOT IN ('accepted','delivered','read','cancelled','failed'))
+             RETURNING id`,
+            [tenantId, conversationId]
+          );
+          suppressedInFlightMessageIds.push(...suppOutRes.rows.map((r) => r.id));
+
+          const invConfRes = await client.query<{ id: string }>(
+            `UPDATE pending_confirmations
+             SET status = 'invalidated'
+             WHERE tenant_id = $1 AND conversation_id = $2 AND status = 'active'
+             RETURNING id`,
+            [tenantId, conversationId]
+          );
+          invalidatedConfirmations = invConfRes.rows.length;
+
+          const invEvRes = await client.query<{ id: string }>(
+            `UPDATE refusal_evidence
+             SET status = 'invalidated'
+             WHERE tenant_id = $1 AND conversation_id = $2 AND status = 'valid'
+             RETURNING id`,
+            [tenantId, conversationId]
+          );
+          invalidatedRefusalEvidence = invEvRes.rows.length;
+
+          // Withdraw undispatched TMS operations & suppress dispatched ones
+          await client.query(
+            `UPDATE operations
+             SET status = 'cancelled', updated_at = clock_timestamp()
+             WHERE tenant_id = $1 AND conversation_id = $2
+               AND action <> 'opt_out'
+               AND first_dispatch_intent_at IS NULL
+               AND status IN ('pending', 'in_flight')`,
+            [tenantId, conversationId]
+          );
+          await client.query(
+            `UPDATE operations
+             SET status = 'unknown', suppressed_by_withdrawal = TRUE,
+                 disposition = 'needs_review', next_action_at = NULL,
+                 updated_at = clock_timestamp()
+             WHERE tenant_id = $1 AND conversation_id = $2
+               AND action <> 'opt_out'
+               AND first_dispatch_intent_at IS NOT NULL`,
+            [tenantId, conversationId]
+          );
+
+          const nextState = stopClassification === "explicit_stop" ? "OPTED_OUT" : "HUMAN_TAKEOVER";
+          const updConv = await client.query<ConversationRow>(
+            `UPDATE conversations
+             SET state = $3, ai_paused = TRUE, version = version + 1, updated_at = clock_timestamp()
+             WHERE tenant_id = $1 AND id = $2
+             RETURNING *`,
+            [tenantId, conversationId, nextState]
+          );
+          finalConv = updConv.rows[0] ?? conv;
+
+          if (stopClassification === "explicit_stop") {
+            const existingOptOut = await client.query<{ id: string }>(
+              `SELECT id FROM operations
+               WHERE tenant_id = $1 AND shipment_id = $2 AND action = 'opt_out'
+               LIMIT 1`,
+              [tenantId, conv.awb]
+            );
+            if (existingOptOut.rows[0]) {
+              optOutOperationId = existingOptOut.rows[0].id;
+            } else {
+              const authId = `auth:optout:${inboxEventId}`;
+              const opId = `op:optout:${inboxEventId}`;
+              const obId = `ob:optout:${inboxEventId}`;
+              const idemKey = `optout:${tenantId}:${conv.awb}`;
+              await client.query(
+                `INSERT INTO action_authorizations (
+                   id, tenant_id, conversation_id, ndr_id, shipment_id, action, status,
+                   source_event_id, initiated_by, canonical_schema_version,
+                   normalized_payload_hash, conversation_version
+                 ) VALUES ($1,$2,$3,$4,$5,'opt_out','consumed',$6,'customer','tms-payload-v1',$7,$8)`,
+                [
+                  authId,
+                  tenantId,
+                  conversationId,
+                  conv.ndr_id,
+                  conv.awb,
+                  inboxEventId,
+                  optOutEmptyPayloadHash,
+                  finalConv.version,
+                ]
+              );
+              await client.query(
+                `INSERT INTO operations (
+                   id, tenant_id, conversation_id, shipment_id, action, authorization_id,
+                   idempotency_key, request_payload_encrypted, request_payload_hash, status
+                 ) VALUES ($1,$2,$3,$4,'opt_out',$5,$6,$7,$8,'pending')`,
+                [
+                  opId,
+                  tenantId,
+                  conversationId,
+                  conv.awb,
+                  authId,
+                  idemKey,
+                  optOutEmptyPayloadEncrypted,
+                  optOutEmptyPayloadHash,
+                ]
+              );
+              await client.query(
+                `INSERT INTO outbox_events (
+                   id, tenant_id, conversation_id, kind, operation_id, message_id,
+                   provider_idempotent, status, max_attempts, next_run_at
+                 ) VALUES ($1,$2,$3,'tms_operation',$4,NULL,TRUE,'pending',5,clock_timestamp())`,
+                [obId, tenantId, conversationId, opId]
+              );
+              if (timelineEventId) {
+                await client.query(
+                  `INSERT INTO timeline_events (id, tenant_id, conversation_id, awb, event_type, payload)
+                   VALUES ($1,$2,$3,$4,'ACTION_PENDING',$5::jsonb)`,
+                  [
+                    timelineEventId,
+                    tenantId,
+                    conversationId,
+                    conv.awb,
+                    JSON.stringify({ action: "opt_out", operation_id: opId, idempotency_key: idemKey }),
+                  ]
+                );
+              }
+              optOutOperationId = opId;
+            }
+          }
+        }
+
+        return {
+          outcome: "ingested" as const,
+          inboxEvent: mapInboxEvent(ibRes.rows[0]),
+          message: mapMessage(msgRes.rows[0]),
+          conversation: mapConversation(finalConv),
+          cancelledReminderIds,
+          cancelledOutboundMessageIds,
+          suppressedInFlightMessageIds,
+          invalidatedConfirmations,
+          invalidatedRefusalEvidence,
+          optOutOperationId,
+        };
+      },
+
+      // ---------------------------------------------------------------------
+      // Remaining StoreTx methods — implemented in Stage 4B-C
+      // ---------------------------------------------------------------------
       recordRefusalEvidence: notImplemented("recordRefusalEvidence"),
       getValidRefusalEvidence: notImplemented("getValidRefusalEvidence"),
       invalidateRefusalEvidence: notImplemented("invalidateRefusalEvidence"),
@@ -1234,9 +1876,6 @@ export class PostgresConversationStore implements ConversationStore {
       recordOutboundAttemptResult: notImplemented("recordOutboundAttemptResult"),
       markOutboundAttemptUncertainOnRecovery: notImplemented("markOutboundAttemptUncertainOnRecovery"),
       listOutboundAttempts: notImplemented("listOutboundAttempts"),
-      recordDeliveryReceipt: notImplemented("recordDeliveryReceipt"),
-      listUnmatchedDeliveryReceipts: notImplemented("listUnmatchedDeliveryReceipts"),
-      listDeliveryReceiptConflicts: notImplemented("listDeliveryReceiptConflicts"),
       correlateAcceptedOutboundAttempt: notImplemented("correlateAcceptedOutboundAttempt"),
       cancelEligibleRemindersOnInboundReply: notImplemented("cancelEligibleRemindersOnInboundReply"),
       applyControlWithdrawalToOutbound: notImplemented("applyControlWithdrawalToOutbound"),
