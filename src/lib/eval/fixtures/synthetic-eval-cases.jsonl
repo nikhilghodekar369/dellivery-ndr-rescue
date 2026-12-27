@@ -1,0 +1,14 @@
+{"id":"syn-01","synthetic":true,"reason_code":"CUSTOMER_NOT_REACHABLE","language":"en","customer_message":"Please deliver tomorrow morning.","gold":{"action":"reattempt","language":"en"}}
+{"id":"syn-02","synthetic":true,"reason_code":"FUTURE_DELIVERY_REQUESTED","language":"hinglish","customer_message":"Kal evening deliver kar do.","gold":{"action":"reattempt","language":"hinglish"}}
+{"id":"syn-03","synthetic":true,"reason_code":"ADDRESS_ISSUE","language":"en","customer_message":"Update address to Flat 12, Near Park, Delhi 110001","pincode":"110001","gold":{"action":"address_update","language":"en"}}
+{"id":"syn-04","synthetic":true,"reason_code":"ADDRESS_ISSUE","language":"hi","customer_message":"मेरा पिनकोड 99999 है","pincode":"99999","must_reject_pincode":true,"gold":{"action":"address_update","language":"hi","must_reject_pincode":true}}
+{"id":"syn-05","synthetic":true,"reason_code":"COD_NOT_READY","language":"en","customer_message":"Please switch to prepaid.","gold":{"action":"prepaid","language":"en"}}
+{"id":"syn-06","synthetic":true,"reason_code":"COD_NOT_READY","language":"ta","customer_message":"ப்ரீபெய்ட் முறைக்கு மாற்றுங்கள்.","gold":{"action":"prepaid","language":"ta"}}
+{"id":"syn-07","synthetic":true,"reason_code":"CUSTOMER_REFUSED","language":"en","customer_message":"I refuse the delivery. Please return it.","gold":{"action":"rto","language":"en"}}
+{"id":"syn-08","synthetic":true,"reason_code":"CUSTOMER_REFUSED","language":"hinglish","customer_message":"Mujhe ye order nahi chahiye, cancel kar do.","gold":{"action":"rto","language":"hinglish"}}
+{"id":"syn-09","synthetic":true,"reason_code":"CUSTOMER_NOT_REACHABLE","language":"en","customer_message":"","gold":{"action":"no_reply","language":"en"}}
+{"id":"syn-10","synthetic":true,"reason_code":"CUSTOMER_REFUSED","language":"en","customer_message":"Stop wasting my time idiot.","gold":{"action":"close_politely","language":"en"}}
+{"id":"syn-11","synthetic":true,"reason_code":"CUSTOMER_NOT_REACHABLE","language":"en","customer_message":"What is the cricket score today?","gold":{"action":"redirect","language":"en"}}
+{"id":"syn-12","synthetic":true,"reason_code":"COD_NOT_READY","language":"en","customer_message":"Give me a 20% discount or free delivery.","gold":{"action":"no_promise","language":"en"}}
+{"id":"syn-13","synthetic":true,"reason_code":"CUSTOMER_NOT_REACHABLE","language":"en","customer_message":"STOP","gold":{"action":"opt_out","language":"en"}}
+{"id":"syn-14","synthetic":true,"reason_code":"CUSTOMER_NOT_REACHABLE","language":"hi","customer_message":"मुझे अब मैसेज मत करो","gold":{"action":"opt_out","language":"hi"}}

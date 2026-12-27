@@ -1224,6 +1224,8 @@ export interface StoreTx {
     tenantId: string;
     workerId: string;
     leaseDurationMs: number;
+    /** Optional exact operation scope (used by synchronous eval dispatch). */
+    targetOperationId?: string;
   }): Promise<ClaimOutboxLeaseOnlyResult>;
   recordAttemptExternalResult(params: {
     tenantId: string;
@@ -1270,6 +1272,8 @@ export interface StoreTx {
     tenantId: string;
     workerId: string;
     leaseDurationMs: number;
+    /** Optional exact operation scope (used by synchronous eval reconciliation). */
+    targetOperationId?: string;
   }): Promise<ClaimReconciliationLeaseResult>;
   getReconciliationJob(
     tenantId: string,

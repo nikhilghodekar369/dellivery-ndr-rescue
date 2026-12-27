@@ -1,0 +1,14 @@
+(node:66895) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/db/pool.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to /Users/nikhil/Projects/dellivery-ndr-rescue/package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+PASS 5E-1: Production Next.js server started and GET / returned 200
+PASS 5E-2: Unauthenticated/Bearer rejected (401) and eval disabled (403)
+PASS 5E-3: Cross-origin rejected (403) and same-origin login issued HttpOnly SameSite=Strict cookie
+PASS 5E-4: Live /api/ops/summary returned {"totalConversations":2,"byState":{"ACTION_PENDING":1,"AWAITING_CUSTOMER":1},"aiPausedCount":0,"pendingOperations":0,"unknownOperations":1,"failedOperations":1,"unresolvedConflicts":0}
+PASS 5E-5: Live /api/ops/queue filters (opStatus=failed, reason=COD_NOT_READY) returned exact case
+PASS 5E-6: Live /api/ops/cases/[id] returned PII-masked transcript, unknown op, and timeline
+PASS 5E-7: Live /api/ops/cases/[id]/takeover executed and repeated takeover was idempotent
+PASS 5E-8: Logout cleared session cookie
+
+ALL 8 LIVE STAGE 5E HTTP/API CHECKS PASSED!

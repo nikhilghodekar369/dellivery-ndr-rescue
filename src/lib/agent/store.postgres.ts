@@ -2294,9 +2294,11 @@ export class PostgresConversationStore implements ConversationStore {
         const res = await client.query<Record<string, unknown>>(
           `INSERT INTO action_authorizations (
              id, tenant_id, conversation_id, ndr_id, shipment_id, action, status,
-             source_event_id, initiated_by, canonical_schema_version,
-             normalized_payload_hash, conversation_version, expires_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+             confirmation_id, confirmation_generation, refusal_evidence_id,
+             serviceability_check_id, source_event_id, initiated_by,
+             canonical_schema_version, normalized_payload_hash,
+             conversation_version, expires_at
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
            RETURNING *`,
           [
             rec.id,
@@ -2306,6 +2308,10 @@ export class PostgresConversationStore implements ConversationStore {
             rec.shipment_id,
             rec.action,
             rec.status,
+            rec.confirmation_id ?? null,
+            rec.confirmation_generation ?? null,
+            rec.refusal_evidence_id ?? null,
+            rec.serviceability_check_id ?? null,
             rec.source_event_id,
             rec.initiated_by,
             rec.canonical_schema_version,
@@ -2318,6 +2324,19 @@ export class PostgresConversationStore implements ConversationStore {
         return {
           ...rec,
           id: String(row.id),
+          confirmation_id: row.confirmation_id === null ? null : String(row.confirmation_id),
+          confirmation_generation:
+            row.confirmation_generation === null
+              ? null
+              : Number(row.confirmation_generation),
+          refusal_evidence_id:
+            row.refusal_evidence_id === null
+              ? null
+              : String(row.refusal_evidence_id),
+          serviceability_check_id:
+            row.serviceability_check_id === null
+              ? null
+              : String(row.serviceability_check_id),
           created_at: toIso(row.created_at as string | Date),
         };
       },
@@ -2536,11 +2555,82 @@ export class PostgresConversationStore implements ConversationStore {
             `Authorization snapshot is not active (status=${String(auth.status)})`
           );
         }
-        if (auth.expires_at) {
-          const clockRes = await client.query<{ now: Date }>(`SELECT clock_timestamp() AS now`);
-          const nowMs = new Date(clockRes.rows[0].now).getTime();
-          if (new Date(auth.expires_at as string | Date).getTime() <= nowMs) {
-            throw new PersistenceInvariantError("Authorization snapshot has expired");
+        // Lock confirmation (slot 8) and evidence records (FOR UPDATE) strictly
+        // AFTER slot 2 (conversation), slot 3 (operations), and slot 4 (authorization).
+        // Evaluate the trusted PostgreSQL clock AFTER acquiring these locks so any
+        // concurrent invalidation or expiry cannot race past the check.
+        if (!auth.confirmation_id || auth.confirmation_generation === null) {
+          throw new PersistenceInvariantError(
+            "Confirmed action requires confirmation_id and confirmation_generation"
+          );
+        }
+        const confRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM pending_confirmations
+           WHERE tenant_id = $1 AND id = $2 AND conversation_id = $3 AND generation = $4
+           FOR UPDATE`,
+          [tenantId, String(auth.confirmation_id), conversationId, Number(auth.confirmation_generation)]
+        );
+        const conf = confRes.rows[0];
+        if (!conf || String(conf.action) !== String(auth.action) || String(conf.status) !== "confirmed") {
+          throw new PersistenceInvariantError("Persisted confirmation does not match authorization");
+        }
+
+        let svc: Record<string, unknown> | undefined;
+        if (String(auth.action) === "address_update") {
+          if (!auth.serviceability_check_id) {
+            throw new PersistenceInvariantError("address_update requires serviceability_check_id");
+          }
+          const svcRes = await client.query<Record<string, unknown>>(
+            `SELECT * FROM serviceability_checks WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+            [tenantId, String(auth.serviceability_check_id)]
+          );
+          svc = svcRes.rows[0];
+        }
+
+        let ev: Record<string, unknown> | undefined;
+        if (String(auth.action) === "rto") {
+          if (!auth.refusal_evidence_id) {
+            throw new PersistenceInvariantError("RTO requires refusal_evidence_id");
+          }
+          const evRes = await client.query<Record<string, unknown>>(
+            `SELECT * FROM refusal_evidence
+             WHERE tenant_id = $1 AND id = $2 AND conversation_id = $3 AND confirmation_generation = $4
+             FOR UPDATE`,
+            [tenantId, String(auth.refusal_evidence_id), conversationId, Number(auth.confirmation_generation)]
+          );
+          ev = evRes.rows[0];
+        }
+
+        // Read DB clock strictly after all row locks are acquired.
+        const clockRes = await client.query<{ now: Date }>(`SELECT clock_timestamp() AS now`);
+        const nowMs = new Date(clockRes.rows[0].now).getTime();
+        if (auth.expires_at && new Date(auth.expires_at as string | Date).getTime() <= nowMs) {
+          throw new PersistenceInvariantError("Authorization snapshot has expired");
+        }
+        if (conf.expires_at && new Date(conf.expires_at as string | Date).getTime() <= nowMs) {
+          throw new PersistenceInvariantError("Confirmed action confirmation has expired");
+        }
+
+        if (String(auth.action) === "address_update") {
+          const confEntities = (conf.entities && typeof conf.entities === "object" && !Array.isArray(conf.entities)
+            ? conf.entities
+            : {}) as Record<string, unknown>;
+          if (
+            !svc ||
+            String(svc.tenant_id) !== tenantId ||
+            String(svc.conversation_id) !== conversationId ||
+            String(svc.shipment_id) !== String(auth.shipment_id) ||
+            svc.serviceable !== true ||
+            new Date(svc.expires_at as string | Date).getTime() <= nowMs ||
+            String(svc.pincode) !== String(confEntities.pincode ?? "")
+          ) {
+            throw new PersistenceInvariantError(
+              "Address serviceability check is missing, expired, unserviceable, or mismatched"
+            );
+          }
+        } else if (String(auth.action) === "rto") {
+          if (!ev || String(ev.status) !== "valid" || ev.explicit_refusal !== true) {
+            throw new PersistenceInvariantError("RTO refusal evidence is missing or invalid");
           }
         }
 
@@ -2688,11 +2778,12 @@ export class PostgresConversationStore implements ConversationStore {
         } as unknown as Awaited<ReturnType<StoreTx["getOutboxForOperation"]>>;
       },
 
-      claimOutboxLeaseOnly: async ({ tenantId, workerId, leaseDurationMs }) => {
+      claimOutboxLeaseOnly: async ({ tenantId, workerId, leaseDurationMs, targetOperationId }) => {
         const candRes = await client.query<Record<string, unknown>>(
           `SELECT * FROM outbox_events
            WHERE tenant_id = $1
              AND kind = 'tms_operation'
+             AND ($2::text IS NULL OR operation_id = $2)
              AND (
                (status = 'pending' AND next_run_at <= clock_timestamp())
                OR (status = 'in_flight' AND lease_expires_at IS NOT NULL AND lease_expires_at <= clock_timestamp())
@@ -2700,7 +2791,7 @@ export class PostgresConversationStore implements ConversationStore {
            ORDER BY next_run_at ASC, id ASC
            LIMIT 1
            FOR UPDATE SKIP LOCKED`,
-          [tenantId]
+          [tenantId, targetOperationId ?? null]
         );
         const cand = candRes.rows[0];
         if (!cand) {
@@ -3204,12 +3295,13 @@ export class PostgresConversationStore implements ConversationStore {
         }
       },
 
-      claimReconciliationLeaseOnly: async ({ tenantId, workerId, leaseDurationMs }) => {
+      claimReconciliationLeaseOnly: async ({ tenantId, workerId, leaseDurationMs, targetOperationId }) => {
         if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) throw new PersistenceInvariantError("leaseDurationMs must be a positive finite number");
         const candRes = await client.query<Record<string, unknown>>(
-          `SELECT *, (deadline_at <= clock_timestamp()) AS deadline_exceeded FROM reconciliation_jobs WHERE tenant_id = $1 AND
+          `SELECT *, (deadline_at <= clock_timestamp()) AS deadline_exceeded FROM reconciliation_jobs WHERE tenant_id = $1
+           AND ($2::text IS NULL OR operation_id = $2) AND
            (((status IN ('verification_pending','unknown')) AND next_run_at <= clock_timestamp()) OR (status = 'verifying' AND lease_expires_at <= clock_timestamp()))
-           ORDER BY next_run_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`, [tenantId]
+           ORDER BY next_run_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`, [tenantId, targetOperationId ?? null]
         );
         const cand = candRes.rows[0];
         if (!cand) return { status: "idle" as const };

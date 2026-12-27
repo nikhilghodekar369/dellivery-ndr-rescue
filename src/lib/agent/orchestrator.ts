@@ -28,7 +28,7 @@
  * messaging / reminder workers (Stage 3D).
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import type {
   ConversationRecord,
@@ -88,6 +88,12 @@ export interface InboundMessageInput {
   text: string;
   payloadHash: string;
   rawTextEncrypted: string;
+  /** Optional caller-supplied inbound message ID so AEAD ciphertext binds to messages.id. */
+  inboundMessageId?: string;
+  /** Optional caller-supplied inbox event ID so AEAD envelopes can bind to recordId. */
+  inboxEventId?: string;
+  /** Optional encrypted canonical inbox envelope (`{ canonicalEventId, plaintext }`). */
+  eventPayloadEncrypted?: string;
   knownCustomerNames?: string[];
   preferredLanguage?: SupportedLanguage | null;
   /** Optional provider ordering metadata for out-of-order detection. */
@@ -117,6 +123,10 @@ export interface InboundMessageResult {
   escalatedToHuman: boolean;
   optedOut: boolean;
   confirmationMatched: boolean;
+  /** Persisted source inbox event ID for refusal-evidence linkage. */
+  inboxEventId?: string;
+  /** Shipment-level opt_out operation ID created or reused by STOP/opt_out. */
+  optOutOperationId?: string;
   errorCode?: string;
 }
 
@@ -127,6 +137,15 @@ export interface OrchestratorDeps {
   idGen?: () => string;
   defaultLeaseDurationMs?: number;
   retryBackoffMs?: number;
+  /**
+   * Optional AEAD encryption callback for the canonical empty `{}` payload
+   * persisted when STOP / model-classified opt_out calls `handleStopForOperations()`.
+   */
+  encryptOptOutPayload?: (
+    tenantId: string,
+    authorizationId: string,
+    canonicalEmptyJson: string
+  ) => string;
 }
 
 class StaleClaimRollbackError extends Error {
@@ -353,6 +372,24 @@ export class ConversationOrchestrator {
   private readonly idGen: () => string;
   private readonly defaultLeaseDurationMs: number;
   private readonly retryBackoffMs: number;
+  private readonly encryptOptOutPayload?: OrchestratorDeps["encryptOptOutPayload"];
+
+  private prepareStopBundle(tenantId: string, sourceEventKey: string) {
+    const emptyJson = "{}";
+    const authorizationId = `auth:stop:${sourceEventKey}`;
+    return {
+      optedOutTimelineEventId: this.idGen(),
+      actionPendingTimelineEventId: this.idGen(),
+      authorizationId,
+      operationId: `op:stop:${sourceEventKey}`,
+      outboxId: `ob:stop:${sourceEventKey}`,
+      idempotencyKey: `op:${authorizationId}`,
+      emptyPayloadHash: createHash("sha256").update(emptyJson, "utf8").digest("hex"),
+      emptyPayloadEncrypted: this.encryptOptOutPayload
+        ? this.encryptOptOutPayload(tenantId, authorizationId, emptyJson)
+        : undefined,
+    };
+  }
 
   constructor(deps: OrchestratorDeps) {
     this.store = deps.store;
@@ -362,6 +399,7 @@ export class ConversationOrchestrator {
     this.defaultLeaseDurationMs =
       deps.defaultLeaseDurationMs ?? DEFAULT_INBOX_LEASE_MS;
     this.retryBackoffMs = deps.retryBackoffMs ?? 0;
+    this.encryptOptOutPayload = deps.encryptOptOutPayload;
   }
 
   async ingestNdrEvent(input: IngestNdrInput): Promise<IngestNdrResult> {
@@ -457,6 +495,16 @@ export class ConversationOrchestrator {
       );
     }
 
+    // Pre-generate IDs and encrypt any deterministic STOP payload OUTSIDE
+    // the retryable transaction so 40001/40P01 retries reuse identical values
+    // and never perform cryptographic work inside `withTransaction()`.
+    const preparedInboxEventId = input.inboxEventId ?? this.idGen();
+    const preparedInboundMessageId = input.inboundMessageId ?? this.idGen();
+    const preparedStop =
+      stopIntent === "opt_out"
+        ? this.prepareStopBundle(input.tenantId, preparedInboxEventId)
+        : null;
+
     // ---- Stage A: Short transaction (insert/inspect inbox, gates, durable claim) ----
     const stageA = await this.store.withTransaction(async (tx) => {
       const conv = await tx.loadConversation(
@@ -470,14 +518,15 @@ export class ConversationOrchestrator {
       const coreRecord = assertValidConversation(conv);
 
       const inbox = await tx.insertInboxEvent({
-        id: this.idGen(),
+        id: preparedInboxEventId,
         tenant_id: input.tenantId,
         conversation_id: conv.id,
         source: "customer_channel",
         event_type: "customer_message",
         canonical_event_id: input.providerMessageId,
         payload_hash: input.payloadHash,
-        event_payload_encrypted: input.rawTextEncrypted,
+        event_payload_encrypted:
+          input.eventPayloadEncrypted ?? input.rawTextEncrypted,
         received_at: now.toISOString(),
         provider_timestamp: input.providerTimestamp ?? null,
         provider_sequence: input.providerSequence ?? null,
@@ -520,7 +569,7 @@ export class ConversationOrchestrator {
       }
 
       await tx.appendMessage({
-        id: this.idGen(),
+        id: preparedInboundMessageId,
         tenant_id: input.tenantId,
         conversation_id: conv.id,
         direction: "inbound",
@@ -542,13 +591,29 @@ export class ConversationOrchestrator {
         await tx.invalidateRefusalEvidence(input.tenantId, conv.id);
         if (res.allowed) {
           await tx.appendTimelineEvent({
-            id: this.idGen(),
+            id: preparedStop!.optedOutTimelineEventId,
             tenantId: input.tenantId,
             conversationId: conv.id,
             awb: conv.awb,
             eventType: "OPTED_OUT",
             payload: { source: "explicit_stop" },
           });
+        }
+        let optOutOperationId: string | undefined;
+        if (preparedStop!.emptyPayloadEncrypted !== undefined) {
+          const stopOpRes = await tx.handleStopForOperations({
+            tenantId: input.tenantId,
+            conversationId: conv.id,
+            stopSourceEventId: inbox.record.id,
+            newAuthorizationId: preparedStop!.authorizationId,
+            newOperationId: preparedStop!.operationId,
+            newOutboxId: preparedStop!.outboxId,
+            newIdempotencyKey: preparedStop!.idempotencyKey,
+            emptyPayloadEncrypted: preparedStop!.emptyPayloadEncrypted,
+            emptyPayloadHash: preparedStop!.emptyPayloadHash,
+            timelineEventId: preparedStop!.actionPendingTimelineEventId,
+          });
+          optOutOperationId = stopOpRes.optOutOperation.id;
         }
         await tx.markInboxEventProcessed({
           tenantId: input.tenantId,
@@ -574,6 +639,8 @@ export class ConversationOrchestrator {
             escalatedToHuman: false,
             optedOut: nextConv.state === "OPTED_OUT",
             confirmationMatched: false,
+            inboxEventId: inbox.record.id,
+            ...(optOutOperationId ? { optOutOperationId } : {}),
           } satisfies InboundMessageResult,
         };
       }
@@ -908,6 +975,16 @@ export class ConversationOrchestrator {
       };
     }
 
+    // Pre-generate timeline IDs and encrypt any model-classified opt_out payload
+    // OUTSIDE the retryable Stage C transaction.
+    const preparedExtractionTimelineEventId = extraction.ok
+      ? this.idGen()
+      : null;
+    const preparedModelStop =
+      extraction.ok && extraction.proposedAction.type === "opt_out"
+        ? this.prepareStopBundle(input.tenantId, stageA.inboxEventId)
+        : null;
+
     // ---- Stage C: Short transaction (recheck claim, version, state; commit atomically) ----
     try {
       return await this.store.withTransaction(async (tx) => {
@@ -1059,7 +1136,7 @@ export class ConversationOrchestrator {
         }
 
         await tx.appendTimelineEvent({
-          id: this.idGen(),
+          id: preparedExtractionTimelineEventId!,
           tenantId: input.tenantId,
           conversationId: conv.id,
           awb: conv.awb,
@@ -1107,13 +1184,29 @@ export class ConversationOrchestrator {
           await tx.invalidateRefusalEvidence(input.tenantId, conv.id);
           if (stopRes.allowed) {
             await tx.appendTimelineEvent({
-              id: this.idGen(),
+              id: preparedModelStop!.optedOutTimelineEventId,
               tenantId: input.tenantId,
               conversationId: conv.id,
               awb: conv.awb,
               eventType: "OPTED_OUT",
               payload: { source: "model_intent" },
             });
+          }
+          let optOutOperationId: string | undefined;
+          if (preparedModelStop!.emptyPayloadEncrypted !== undefined) {
+            const stopOpRes = await tx.handleStopForOperations({
+              tenantId: input.tenantId,
+              conversationId: conv.id,
+              stopSourceEventId: stageA.inboxEventId,
+              newAuthorizationId: preparedModelStop!.authorizationId,
+              newOperationId: preparedModelStop!.operationId,
+              newOutboxId: preparedModelStop!.outboxId,
+              newIdempotencyKey: preparedModelStop!.idempotencyKey,
+              emptyPayloadEncrypted: preparedModelStop!.emptyPayloadEncrypted,
+              emptyPayloadHash: preparedModelStop!.emptyPayloadHash,
+              timelineEventId: preparedModelStop!.actionPendingTimelineEventId,
+            });
+            optOutOperationId = stopOpRes.optOutOperation.id;
           }
           const completed = await tx.completeInboxEventClaim({
             tenantId: input.tenantId,
@@ -1142,6 +1235,8 @@ export class ConversationOrchestrator {
             escalatedToHuman: false,
             optedOut: nextConv.state === "OPTED_OUT",
             confirmationMatched: false,
+            inboxEventId: stageA.inboxEventId,
+            ...(optOutOperationId ? { optOutOperationId } : {}),
           };
         }
 
@@ -1300,6 +1395,7 @@ export class ConversationOrchestrator {
           escalatedToHuman: false,
           optedOut: finalConv.state === "OPTED_OUT",
           confirmationMatched,
+          inboxEventId: stageA.inboxEventId,
         };
       });
     } catch (err) {

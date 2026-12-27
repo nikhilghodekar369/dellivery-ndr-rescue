@@ -1,0 +1,10 @@
+(node:66538) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/db/pool.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to /Users/nikhil/Projects/dellivery-ndr-rescue/package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+PASS G2.2b-1: Tenant A outreach drove language=ta + tone=concise from PostgreSQL brand_configs
+PASS G2.2b-2: Tenant A blocked RTO via PostgreSQL brand_configs with 0 TMS writes
+PASS G2.2b-3: Tenant A opt_out bypassed brand action restriction and executed STOP against PG
+PASS G2.2b-4: Tenant B (same brand_id) stayed isolated in PG (hi + formal + RTO confirmation & refusal evidence persisted)
+
+ALL 4 REAL POSTGRESQL G2.2b RUNTIME CHECKS PASSED!

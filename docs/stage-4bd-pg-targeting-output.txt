@@ -1,0 +1,15 @@
+PostgreSQL version: PostgreSQL 16.16 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.4.1.1), 64-bit
+Command: PGDATABASE=dellivery_eval_v7_test PGHOST=127.0.0.1 PGPORT=5432 node scripts/verify-pg-targeting.mjs
+---
+(node:59487) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/agent/store.postgres.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to /Users/nikhil/Projects/dellivery-ndr-rescue/package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+PASS PG-1: claimOutboxLeaseOnly(targetOperationId='op-B') skipped older ob-A; ob-A remains pending
+PASS PG-2: claimOutboxLeaseOnly(targetOperationId='op-Z') returned idle without touching ob-A
+PASS PG-3: Concurrent claimOutboxLeaseOnly(targetOperationId='op-A') -> 1 claimed, 1 idle
+PASS PG-4: claimReconciliationLeaseOnly(targetOperationId='op-B') skipped older rj-A; rj-A remains verification_pending
+PASS PG-5: claimReconciliationLeaseOnly(targetOperationId='op-Z') returned idle without touching rj-A
+PASS PG-6: Concurrent claimReconciliationLeaseOnly(targetOperationId='op-A') -> 1 claimed, 1 idle
+
+ALL 6 REAL POSTGRESQL 16.16 TARGETING CONCURRENCY TESTS PASSED!

@@ -31,6 +31,7 @@ import type { Pool } from "pg";
 
 const { PostgresConversationStore } = await import("./store.postgres");
 const { PersistenceInvariantError } = await import("./persistence-types");
+const { ConversationOrchestrator } = await import("./orchestrator");
 const { encryptAead, decryptAead } = await import("../crypto/aead");
 
 function makeMockPool(
@@ -1061,6 +1062,10 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       shipment_id: "AWB-C1",
       action: "reattempt",
       status: "active",
+      confirmation_id: "pc-c1",
+      confirmation_generation: 1,
+      refusal_evidence_id: null,
+      serviceability_check_id: null,
       source_event_id: "ev-c1",
       initiated_by: "customer",
       canonical_schema_version: "tms-payload-v1",
@@ -1116,6 +1121,25 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
     const mock = makeMockPool((sql, params) => {
       if (sql.includes("FROM conversations") && sql.includes("FOR UPDATE")) {
         return { rows: [convRow] };
+      }
+      if (sql.includes("SELECT clock_timestamp() AS now")) {
+        return { rows: [{ now }] };
+      }
+      if (sql.includes("FROM pending_confirmations")) {
+        return {
+          rows: [
+            {
+              id: "pc-c1",
+              tenant_id: "t-1",
+              conversation_id: "c-c1",
+              generation: 1,
+              action: "reattempt",
+              status: "confirmed",
+              entities: { day_offset: 1, slot: "morning" },
+              expires_at: new Date(now.getTime() + 600_000),
+            },
+          ],
+        };
       }
       if (sql.includes("FROM action_authorizations") && sql.includes("FOR UPDATE")) {
         return { rows: [authRow] };
@@ -1385,5 +1409,283 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       assert.equal(valid.explicit_refusal, true);
       assert.equal(valid.status, "valid");
     });
+  });
+
+  it("reuses all pre-generated STOP IDs and ciphertext across real PostgresConversationStore 40001/40P01 retries", async () => {
+    for (const sqlState of ["40001", "40P01"] as const) {
+      let failedOnce = false;
+      const inTxStack: boolean[] = [];
+      let encryptCalls = 0;
+      let encryptedInsideTx = false;
+      const captured = {
+        inboxIds: [] as string[],
+        msgIds: [] as string[],
+        optedOutTimelineIds: [] as string[],
+        actionPendingTimelineIds: [] as string[],
+        authIds: [] as string[],
+        opIds: [] as string[],
+        outboxIds: [] as string[],
+        idemKeys: [] as string[],
+        payloads: [] as string[],
+      };
+
+      const baseConv = {
+        id: "c-pg-stop",
+        tenant_id: "t-1",
+        ndr_id: "NDR-PG-STOP",
+        awb: "AWB-PG-STOP",
+        brand_id: "b-1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        previous_state: null,
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+        version: 1,
+        last_processed_provider_sequence: null,
+        last_processed_provider_timestamp: null,
+        last_processed_received_at: null,
+        created_at: "2026-12-27T10:00:00.000Z",
+        updated_at: "2026-12-27T10:00:00.000Z",
+      };
+
+      const mock = makeMockPool((sql, params) => {
+        if (sql === "BEGIN") {
+          inTxStack.push(true);
+          return { rows: [] };
+        }
+        if (sql === "COMMIT" || sql === "ROLLBACK") {
+          inTxStack.pop();
+          return { rows: [] };
+        }
+        if (sql.includes("FROM conversations") && !sql.includes("FOR UPDATE")) {
+          return { rows: [baseConv] };
+        }
+        if (sql.includes("SELECT awb FROM conversations") && sql.includes("FOR UPDATE")) {
+          return { rows: [{ awb: baseConv.awb }] };
+        }
+        if (sql.includes("FROM conversations") && sql.includes("FOR UPDATE")) {
+          return { rows: [baseConv] };
+        }
+        if (sql.includes("pg_advisory_xact_lock")) {
+          return { rows: [] };
+        }
+        if (sql.includes("INSERT INTO inbox_events")) {
+          captured.inboxIds.push(String(params?.[0]));
+          return {
+            rows: [
+              {
+                id: String(params?.[0]),
+                tenant_id: "t-1",
+                conversation_id: "c-pg-stop",
+                source: "customer_channel",
+                event_type: "customer_message",
+                canonical_event_id: String(params?.[4]),
+                provider_name: null,
+                provider_account_id: null,
+                payload_hash: String(params?.[7]),
+                event_payload_encrypted: String(params?.[8]),
+                received_at: "2026-12-27T10:00:00.000Z",
+                provider_timestamp: null,
+                provider_sequence: null,
+                processed_at: null,
+                processing_status: "received",
+                processing_owner: null,
+                processing_token: 0,
+                processing_lease_expires_at: null,
+                processing_attempts: 0,
+                max_processing_attempts: 3,
+                last_error_code: null,
+                next_retry_at: null,
+              },
+            ],
+          };
+        }
+        if (sql.includes("INSERT INTO messages")) {
+          captured.msgIds.push(String(params?.[0]));
+          return {
+            rows: [
+              {
+                id: String(params?.[0]),
+                tenant_id: "t-1",
+                conversation_id: "c-pg-stop",
+                direction: "inbound",
+                provider_name: null,
+                provider_account_id: null,
+                provider_conversation_id: null,
+                provider_message_id: "pm-pg-stop",
+                raw_text_encrypted: "enc",
+                language: null,
+                delivery_status: null,
+                suppressed_by_control: false,
+                version: 1,
+                created_at: "2026-12-27T10:00:00.000Z",
+                updated_at: "2026-12-27T10:00:00.000Z",
+              },
+            ],
+          };
+        }
+        if (sql.includes("UPDATE conversations")) {
+          return { rows: [{ ...baseConv, state: "OPTED_OUT", ai_paused: true, version: 2 }] };
+        }
+        if (sql.includes("UPDATE inbox_events")) {
+          return {
+            rows: [
+              {
+                id: String(params?.[1] ?? captured.inboxIds[0] ?? "pg-id-1"),
+                tenant_id: "t-1",
+                conversation_id: "c-pg-stop",
+                source: "customer_channel",
+                event_type: "customer_message",
+                canonical_event_id: "pm-pg-stop",
+                provider_name: null,
+                provider_account_id: null,
+                payload_hash: "h-pg-stop",
+                event_payload_encrypted: "enc-msg",
+                received_at: "2026-12-27T10:00:00.000Z",
+                provider_timestamp: null,
+                provider_sequence: null,
+                processed_at: "2026-12-27T10:00:00.000Z",
+                processing_status: "processed",
+                processing_owner: null,
+                processing_token: 0,
+                processing_lease_expires_at: null,
+                processing_attempts: 0,
+                max_processing_attempts: 3,
+                last_error_code: null,
+                next_retry_at: null,
+              },
+            ],
+          };
+        }
+        if (sql.includes("UPDATE reminder_jobs") || sql.includes("UPDATE pending_confirmations") || sql.includes("UPDATE refusal_evidence")) {
+          return { rows: [] };
+        }
+        if (sql.includes("INSERT INTO timeline_events")) {
+          const evType = sql.includes("'ACTION_PENDING'")
+            ? "ACTION_PENDING"
+            : String(params?.[4] ?? "");
+          if (evType === "OPTED_OUT") {
+            captured.optedOutTimelineIds.push(String(params?.[0]));
+          } else if (evType === "ACTION_PENDING") {
+            captured.actionPendingTimelineIds.push(String(params?.[0]));
+            if (!failedOnce) {
+              failedOnce = true;
+              throw Object.assign(new Error(`transient ${sqlState}`), { code: sqlState });
+            }
+          }
+          return {
+            rows: [
+              {
+                id: String(params?.[0]),
+                tenant_id: "t-1",
+                conversation_id: "c-pg-stop",
+                awb: baseConv.awb,
+                event_type: evType,
+                payload: {},
+                created_at: "2026-12-27T10:00:00.000Z",
+              },
+            ],
+          };
+        }
+        if (sql.includes("FROM operations") && sql.includes("FOR UPDATE")) {
+          return { rows: [] };
+        }
+        if (sql.includes("FROM outbox_events") && sql.includes("FOR UPDATE")) {
+          return { rows: [] };
+        }
+        if (sql.includes("INSERT INTO action_authorizations")) {
+          captured.authIds.push(String(params?.[0]));
+          return { rows: [] };
+        }
+        if (sql.includes("INSERT INTO operations")) {
+          captured.opIds.push(String(params?.[0]));
+          captured.idemKeys.push(String(params?.[5]));
+          captured.payloads.push(String(params?.[7]));
+          return {
+            rows: [
+              {
+                id: String(params?.[0]),
+                tenant_id: "t-1",
+                conversation_id: "c-pg-stop",
+                shipment_id: baseConv.awb,
+                action: "opt_out",
+                authorization_id: String(params?.[4]),
+                idempotency_key: String(params?.[5]),
+                canonical_schema_version: "tms-payload-v1",
+                normalized_payload_hash: String(params?.[6]),
+                request_payload_encrypted: String(params?.[7]),
+                request_payload_hash: String(params?.[6]),
+                status: "pending",
+                disposition: "none",
+                suppressed_by_withdrawal: false,
+                verification_status: "unverified",
+                tms_verified: false,
+                attempts: 0,
+                last_error_code: null,
+                next_action_at: "2026-12-27T10:00:00.000Z",
+                created_at: "2026-12-27T10:00:00.000Z",
+                updated_at: "2026-12-27T10:00:00.000Z",
+              },
+            ],
+          };
+        }
+        if (sql.includes("INSERT INTO outbox_events")) {
+          captured.outboxIds.push(String(params?.[0]));
+          return { rows: [] };
+        }
+        return { rows: [] };
+      });
+
+      const store = new PostgresConversationStore(mock.pool, { retryDelayMs: () => 0 });
+      let seq = 0;
+      const orch = new ConversationOrchestrator({
+        store,
+        idGen: () => `pg-id-${++seq}`,
+        encryptOptOutPayload: (tenantId, authId, json) => {
+          encryptCalls += 1;
+          if (inTxStack.length > 0) encryptedInsideTx = true;
+          return `enc:${tenantId}:${authId}:${json}`;
+        },
+        llm: {
+          completeJson: async () => ({ ok: true, rawText: "{}" }),
+        },
+      });
+
+      const res = await orch.processInboundMessage({
+        tenantId: "t-1",
+        conversationId: "c-pg-stop",
+        providerMessageId: "pm-pg-stop",
+        text: "STOP",
+        payloadHash: "h-pg-stop",
+        rawTextEncrypted: "enc-msg",
+      });
+
+      assert.equal(res.optedOut, true);
+      assert.equal(encryptCalls, 1, `${sqlState}: encryptOptOutPayload must execute once`);
+      assert.equal(encryptedInsideTx, false, `${sqlState}: encryption must occur before BEGIN`);
+      assert.equal(mock.queries.filter((q) => q.sql === "ROLLBACK").length, 1);
+      assert.equal(mock.queries.filter((q) => q.sql === "COMMIT").length, 1);
+      assert.equal(mock.getReleased(), 2);
+      assert.equal(captured.inboxIds.length, 2);
+      assert.equal(captured.inboxIds[0], captured.inboxIds[1]);
+      assert.equal(captured.msgIds.length, 2);
+      assert.equal(captured.msgIds[0], captured.msgIds[1]);
+      assert.equal(captured.optedOutTimelineIds.length, 2);
+      assert.equal(captured.optedOutTimelineIds[0], captured.optedOutTimelineIds[1]);
+      assert.equal(captured.authIds.length, 2);
+      assert.equal(captured.authIds[0], captured.authIds[1]);
+      assert.equal(captured.actionPendingTimelineIds.length, 2);
+      assert.equal(captured.actionPendingTimelineIds[0], captured.actionPendingTimelineIds[1]);
+      assert.equal(captured.opIds.length, 2);
+      assert.equal(captured.opIds[0], captured.opIds[1]);
+      assert.equal(captured.outboxIds.length, 2);
+      assert.equal(captured.outboxIds[0], captured.outboxIds[1]);
+      assert.equal(captured.idemKeys.length, 2);
+      assert.equal(captured.idemKeys[0], captured.idemKeys[1]);
+      assert.equal(captured.payloads.length, 2);
+      assert.equal(captured.payloads[0], captured.payloads[1]);
+      assert.equal(captured.payloads[0], `enc:t-1:${captured.authIds[0]}:{}`);
+    }
   });
 });

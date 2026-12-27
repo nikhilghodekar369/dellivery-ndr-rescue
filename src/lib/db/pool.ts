@@ -9,6 +9,7 @@
  * Never logs DATABASE_URL or credentials.
  */
 
+import { createHash } from "node:crypto";
 import { Pool, type PoolConfig } from "pg";
 
 export interface DbPoolConfig {
@@ -56,21 +57,56 @@ export function createDbPool(config: DbPoolConfig): Pool {
 }
 
 const GLOBAL_POOL_KEY = Symbol.for("dellivery.ndr.pg.pool");
-type GlobalWithPool = typeof globalThis & { [GLOBAL_POOL_KEY]?: Pool };
+const GLOBAL_POOL_MAP_KEY = Symbol.for("dellivery.ndr.pg.pools");
+type GlobalWithPool = typeof globalThis & {
+  [GLOBAL_POOL_KEY]?: Pool;
+  [GLOBAL_POOL_MAP_KEY]?: Map<string, Pool>;
+};
+
+function poolFingerprint(config: DbPoolConfig): string {
+  return createHash("sha256")
+    .update(`${config.connectionString}\0${config.max}\0${config.statementTimeoutMs}`)
+    .digest("hex");
+}
+
+/**
+ * Returns a process-shared pool keyed by a SHA-256 fingerprint of its config
+ * so identical runtime calls reuse one pool without exposing credentials.
+ */
+export function getSharedDbPoolForConfig(config: DbPoolConfig): Pool {
+  const g = globalThis as GlobalWithPool;
+  if (!g[GLOBAL_POOL_MAP_KEY]) {
+    g[GLOBAL_POOL_MAP_KEY] = new Map<string, Pool>();
+  }
+  const key = poolFingerprint(config);
+  let pool = g[GLOBAL_POOL_MAP_KEY].get(key);
+  if (!pool) {
+    pool = createDbPool(config);
+    g[GLOBAL_POOL_MAP_KEY].set(key, pool);
+  }
+  return pool;
+}
 
 export function getSharedDbPool(): Pool {
   const g = globalThis as GlobalWithPool;
   if (!g[GLOBAL_POOL_KEY]) {
-    g[GLOBAL_POOL_KEY] = createDbPool(resolveDbPoolConfig());
+    g[GLOBAL_POOL_KEY] = getSharedDbPoolForConfig(resolveDbPoolConfig());
   }
   return g[GLOBAL_POOL_KEY];
 }
 
 export async function closeSharedDbPool(): Promise<void> {
   const g = globalThis as GlobalWithPool;
-  const pool = g[GLOBAL_POOL_KEY];
-  if (pool) {
+  const pools = new Set<Pool>();
+  if (g[GLOBAL_POOL_KEY]) {
+    pools.add(g[GLOBAL_POOL_KEY]);
     delete g[GLOBAL_POOL_KEY];
-    await pool.end();
   }
+  if (g[GLOBAL_POOL_MAP_KEY]) {
+    for (const pool of g[GLOBAL_POOL_MAP_KEY].values()) {
+      pools.add(pool);
+    }
+    g[GLOBAL_POOL_MAP_KEY].clear();
+  }
+  await Promise.all([...pools].map((p) => p.end()));
 }

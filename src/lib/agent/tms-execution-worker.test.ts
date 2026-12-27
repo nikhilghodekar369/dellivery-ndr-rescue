@@ -748,4 +748,215 @@ describe("Stage 3C-3A TMS execution worker", () => {
     assert.equal(fake.calls.length, 1);
     assert.deepEqual(fake.calls[0].payload, { date: "2026-12-29", slot: "morning" });
   });
+
+  it("human takeover before dispatch cancels locally with zero TMS POSTs", async () => {
+    const store = new InMemoryConversationStore({ now: () => MONDAY_IST });
+    const prepared = await seedPreparedPrepaid(store, "ht-before");
+
+    const takeoverRes = await store.withTransaction(async (tx) => {
+      const conv = await tx.loadConversation("t1", "c-ht-before");
+      const ops = await tx.handleHumanTakeoverForOperations({
+        tenantId: "t1",
+        conversationId: "c-ht-before",
+      });
+      await tx.saveConversation(
+        { ...conv!, state: "HUMAN_TAKEOVER", previous_state: "ACTION_PENDING", ai_paused: true },
+        conv!.version
+      );
+      return ops;
+    });
+
+    assert.deepEqual(takeoverRes.cancelledOperationIds, [prepared.operation.id]);
+    assert.deepEqual(takeoverRes.suppressedOperationIds, []);
+
+    const fake = makeFakeTmsClient();
+    const step = await runSingleTmsExecutionStep(
+      {
+        store,
+        tmsClient: fake.client,
+        decryptPayload: (s) => s.replace(/^enc::/, ""),
+        workerId: "w-ht-before",
+        leaseDurationMs: 10_000,
+        now: () => MONDAY_IST,
+      },
+      { tenantId: "t1" }
+    );
+    assert.equal(step.outcome, "idle");
+    assert.equal(fake.calls.length, 0);
+
+    const savedOp = await store.withTransaction((tx) =>
+      tx.getOperation("t1", prepared.operation.id)
+    );
+    assert.equal(savedOp?.status, "cancelled");
+    assert.equal(savedOp?.first_dispatch_intent_at ?? null, null);
+  });
+
+  it("human takeover after dispatch but before response marks unknown/needs_review and prevents resend", async () => {
+    const store = new InMemoryConversationStore({ now: () => MONDAY_IST });
+    const prepared = await seedPreparedPrepaid(store, "ht-inflight");
+    let takeoverRanDuringHttp = false;
+
+    const fake = makeFakeTmsClient(async () => {
+      await store.withTransaction(async (tx) => {
+        const conv = await tx.loadConversation("t1", "c-ht-inflight");
+        const ops = await tx.handleHumanTakeoverForOperations({
+          tenantId: "t1",
+          conversationId: "c-ht-inflight",
+        });
+        assert.deepEqual(ops.cancelledOperationIds, []);
+        assert.deepEqual(ops.suppressedOperationIds, [prepared.operation.id]);
+        await tx.saveConversation(
+          { ...conv!, state: "HUMAN_TAKEOVER", previous_state: "ACTION_PENDING", ai_paused: true },
+          conv!.version
+        );
+      });
+      takeoverRanDuringHttp = true;
+      throw new FakeTmsApiError({ message: "socket drop", status: 0, code: "TIMEOUT" });
+    });
+
+    const step1 = await runSingleTmsExecutionStep(
+      {
+        store,
+        tmsClient: fake.client,
+        decryptPayload: (s) => s.replace(/^enc::/, ""),
+        workerId: "w-ht-inflight",
+        leaseDurationMs: 10_000,
+        now: () => MONDAY_IST,
+      },
+      { tenantId: "t1" }
+    );
+    assert.equal(takeoverRanDuringHttp, true);
+    assert.equal(fake.calls.length, 1);
+    assert.equal(step1.outcome, "stale_claim_evidence_recorded");
+
+    // Second worker tick must NOT issue a duplicate POST after takeover withdrawal
+    const step2 = await runSingleTmsExecutionStep(
+      {
+        store,
+        tmsClient: fake.client,
+        decryptPayload: (s) => s.replace(/^enc::/, ""),
+        workerId: "w-ht-inflight-2",
+        leaseDurationMs: 10_000,
+        now: () => MONDAY_IST,
+      },
+      { tenantId: "t1" }
+    );
+    assert.equal(step2.outcome, "idle");
+    assert.equal(fake.calls.length, 1);
+
+    const savedOp = await store.withTransaction((tx) =>
+      tx.getOperation("t1", prepared.operation.id)
+    );
+    assert.equal(savedOp?.status, "unknown");
+    assert.equal(savedOp?.suppressed_by_withdrawal, true);
+    assert.equal(savedOp?.disposition, "needs_review");
+    assert.ok(savedOp?.first_dispatch_intent_at);
+  });
+
+  it("human takeover after confirmed TMS acceptance preserves dispatched outbox and never cancels externally", async () => {
+    const store = new InMemoryConversationStore({ now: () => MONDAY_IST });
+    const prepared = await seedPreparedPrepaid(store, "ht-accepted");
+    const fake = makeFakeTmsClient(async () => ({ status: "PREPAID_PENDING" }));
+
+    const step1 = await runSingleTmsExecutionStep(
+      {
+        store,
+        tmsClient: fake.client,
+        decryptPayload: (s) => s.replace(/^enc::/, ""),
+        workerId: "w-ht-acc",
+        leaseDurationMs: 10_000,
+        now: () => MONDAY_IST,
+      },
+      { tenantId: "t1" }
+    );
+    assert.equal(step1.outcome, "dispatched_awaiting_verification");
+    assert.equal(fake.calls.length, 1);
+
+    const takeoverRes = await store.withTransaction(async (tx) => {
+      const conv = await tx.loadConversation("t1", "c-ht-accepted");
+      const ops = await tx.handleHumanTakeoverForOperations({
+        tenantId: "t1",
+        conversationId: "c-ht-accepted",
+      });
+      await tx.saveConversation(
+        { ...conv!, state: "HUMAN_TAKEOVER", previous_state: "ACTION_PENDING", ai_paused: true },
+        conv!.version
+      );
+      return ops;
+    });
+
+    assert.deepEqual(takeoverRes.cancelledOperationIds, []);
+    assert.deepEqual(takeoverRes.suppressedOperationIds, [prepared.operation.id]);
+
+    const { op, outbox } = await store.withTransaction(async (tx) => ({
+      op: await tx.getOperation("t1", prepared.operation.id),
+      outbox: await tx.getOutboxForOperation("t1", prepared.operation.id),
+    }));
+    assert.equal(op?.status, "verifying");
+    assert.equal(op?.suppressed_by_withdrawal, true);
+    assert.equal(op?.disposition, "needs_review");
+    assert.ok(op?.first_dispatch_intent_at);
+    // Outbox must remain `dispatched`, NEVER overwritten to `cancelled`.
+    assert.equal(outbox?.status, "dispatched");
+  });
+
+  it("prevents duplicate AI execution and new TMS writes after human takeover", async () => {
+    const { ConversationOrchestrator } = await import("./orchestrator");
+    const store = new InMemoryConversationStore({ now: () => MONDAY_IST });
+    const prepared = await seedPreparedPrepaid(store, "ht-no-dup");
+    await store.withTransaction(async (tx) => {
+      const conv = await tx.loadConversation("t1", "c-ht-no-dup");
+      await tx.handleHumanTakeoverForOperations({
+        tenantId: "t1",
+        conversationId: "c-ht-no-dup",
+      });
+      await tx.saveConversation(
+        { ...conv!, state: "HUMAN_TAKEOVER", previous_state: "ACTION_PENDING", ai_paused: true },
+        conv!.version
+      );
+    });
+
+    let llmCalls = 0;
+    const orch = new ConversationOrchestrator({
+      store,
+      now: () => MONDAY_IST,
+      llm: {
+        completeJson: async () => {
+          llmCalls += 1;
+          return { ok: true, rawText: "{}" };
+        },
+      },
+    });
+    const inbound = await orch.processInboundMessage({
+      tenantId: "t1",
+      conversationId: "c-ht-no-dup",
+      providerMessageId: "post-ht-msg-1",
+      text: "Please deliver tomorrow morning",
+      payloadHash: sha256Hex("post-ht-msg-1"),
+      rawTextEncrypted: "enc::post-ht-msg-1",
+    });
+    assert.equal(inbound.aiSuppressed, true);
+    assert.equal(inbound.authorizedAction, null);
+    assert.equal(llmCalls, 0);
+
+    const fake = makeFakeTmsClient();
+    const step = await runSingleTmsExecutionStep(
+      {
+        store,
+        tmsClient: fake.client,
+        decryptPayload: (s) => s.replace(/^enc::/, ""),
+        workerId: "w-ht-no-dup",
+        leaseDurationMs: 10_000,
+        now: () => MONDAY_IST,
+      },
+      { tenantId: "t1" }
+    );
+    assert.equal(step.outcome, "idle");
+    assert.equal(fake.calls.length, 0);
+
+    const stillCancelled = await store.withTransaction((tx) =>
+      tx.getOperation("t1", prepared.operation.id)
+    );
+    assert.equal(stillCancelled?.status, "cancelled");
+  });
 });

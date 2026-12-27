@@ -1,0 +1,17 @@
+(node:65254) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/db/pool.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to /Users/nikhil/Projects/dellivery-ndr-rescue/package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+PASS C-2: STOP after dispatch intent suppressed dispatched op to unknown (never cancelled/succeeded) and created opt_out
+PASS C-3: stale worker fencing blocked completion and attempt creation against newer lease token (no standalone release method exists)
+PASS C-4: duplicate STOP with identical canonical_event_id deduplicated inbox and reused single opt_out
+PASS C-5: human takeover cancelled pending op, suppressed pending outbound msg/outbox, blocked claims, paused AI, and created zero opt_out ops
+PASS M5-1: getCaseDetail() enforced tenant isolation, PII-masked decrypted messages, and returned ordered timeline
+PASS M5-2: real PostgreSQL queue search/filters (ESCAPE, state, opStatus, reason) and summary metrics verified
+PASS D-3: expired serviceability check rejected by PostgreSQL clock_timestamp() with 0 ops created
+PASS D-4: unserviceable pincode rejected with 0 ops created
+PASS D-5: missing serviceability_check_id rejected with 0 ops created
+PASS D-6: mismatched serviceability pincode rejected with 0 ops created
+PASS D-7: concurrent confirmation invalidation race deterministically blocked (observed pg_blocking_pids waiter pid=65284) with 0 ops created
+
+ALL 11 REAL POSTGRESQL 16.16 STAGE 5B CHECKS PASSED!

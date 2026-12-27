@@ -1594,4 +1594,304 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
       );
     }
   });
+
+  it("prepares STOP encryption and IDs outside retryable transactions for both deterministic STOP and model opt_out", async () => {
+    for (const mode of ["deterministic", "model"] as const) {
+      const inner = new InMemoryConversationStore();
+      const cid = `c-stop-tx-${mode}`;
+      await inner.withTransaction(async (tx) => {
+        await tx.createConversation({
+          id: cid,
+          tenant_id: "t1",
+          ndr_id: `NDR-ST-${mode}`,
+          awb: `AWB-ST-${mode}`,
+          brand_id: "b1",
+          reason_code: "CUSTOMER_NOT_REACHABLE",
+          state: "AWAITING_CUSTOMER",
+          reminder_count: 0,
+          reminder_status: "none",
+          ai_paused: false,
+        });
+      });
+
+      let inTx = false;
+      let retryInjected = false;
+      const seenStopCalls: Array<{
+        authId: string;
+        opId: string;
+        outboxId: string;
+        idemKey: string;
+        timelineEventId: string;
+        payloadEncrypted: string;
+      }> = [];
+      const seenOptedOutTimelineIds: string[] = [];
+      const seenExtractionTimelineIds: string[] = [];
+      const seenInboxIds: string[] = [];
+      const seenInboundMessageIds: string[] = [];
+      let encryptCalls = 0;
+      let encryptCalledWhileInTx = false;
+
+      const wrappedStore: typeof inner = Object.assign(
+        Object.create(Object.getPrototypeOf(inner)),
+        {
+          withTransaction: async <T>(
+            fn: (tx: Parameters<Parameters<typeof inner.withTransaction>[0]>[0]) => Promise<T>
+          ): Promise<T> => {
+            const runOnce = async () =>
+              inner.withTransaction(async (tx) => {
+                inTx = true;
+                try {
+                  const proxyTx = new Proxy(tx, {
+                    get(target, prop, receiver) {
+                      if (prop === "handleStopForOperations") {
+                        return async (
+                          params: Parameters<typeof tx.handleStopForOperations>[0]
+                        ) => {
+                          seenStopCalls.push({
+                            authId: params.newAuthorizationId,
+                            opId: params.newOperationId,
+                            outboxId: params.newOutboxId,
+                            idemKey: params.newIdempotencyKey,
+                            timelineEventId: params.timelineEventId,
+                            payloadEncrypted: params.emptyPayloadEncrypted,
+                          });
+                          if (!retryInjected) {
+                            retryInjected = true;
+                            throw new Error("SIMULATED_40001_RETRY");
+                          }
+                          return target.handleStopForOperations(params);
+                        };
+                      }
+                      if (prop === "insertInboxEvent") {
+                        return async (
+                          ev: Parameters<typeof tx.insertInboxEvent>[0]
+                        ) => {
+                          seenInboxIds.push(ev.id);
+                          return target.insertInboxEvent(ev);
+                        };
+                      }
+                      if (prop === "appendMessage") {
+                        return async (
+                          msg: Parameters<typeof tx.appendMessage>[0]
+                        ) => {
+                          seenInboundMessageIds.push(msg.id);
+                          return target.appendMessage(msg);
+                        };
+                      }
+                      if (prop === "appendTimelineEvent") {
+                        return async (
+                          ev: Parameters<typeof tx.appendTimelineEvent>[0]
+                        ) => {
+                          if (ev.eventType === "OPTED_OUT") {
+                            seenOptedOutTimelineIds.push(ev.id);
+                          }
+                          if (ev.eventType === "EXTRACTION") {
+                            seenExtractionTimelineIds.push(ev.id);
+                          }
+                          return target.appendTimelineEvent(ev);
+                        };
+                      }
+                      const value = Reflect.get(target, prop, receiver);
+                      return typeof value === "function" ? value.bind(target) : value;
+                    },
+                  });
+                  return await fn(proxyTx);
+                } finally {
+                  inTx = false;
+                }
+              });
+
+            try {
+              return await runOnce();
+            } catch (err) {
+              if (err instanceof Error && err.message === "SIMULATED_40001_RETRY") {
+                return await runOnce();
+              }
+              throw err;
+            }
+          },
+        }
+      );
+
+      let seq = 0;
+      const orch = new ConversationOrchestrator({
+        store: wrappedStore,
+        idGen: () => `id-${++seq}`,
+        encryptOptOutPayload: (tenantId, authId, json) => {
+          encryptCalls += 1;
+          if (inTx) encryptCalledWhileInTx = true;
+          return `enc:${tenantId}:${authId}:${json}`;
+        },
+        llm: mockLlm({
+          ok: true,
+          rawText: JSON.stringify({
+            language: "en",
+            language_confidence: 0.99,
+            intent: "opt_out",
+            intent_confidence: 0.99,
+            entities: {},
+            entity_confidence: 0.99,
+            ambiguous: false,
+          }),
+        }),
+      });
+
+      const res = await orch.processInboundMessage({
+        tenantId: "t1",
+        conversationId: cid,
+        providerMessageId: `pm-stop-tx-${mode}`,
+        text: mode === "deterministic" ? "STOP" : "please never contact me again",
+        payloadHash: `h-stop-tx-${mode}`,
+        rawTextEncrypted: "enc-msg",
+      });
+
+      assert.equal(res.optedOut, true);
+      assert.ok(res.optOutOperationId);
+      assert.equal(encryptCalledWhileInTx, false, `${mode}: encryption must happen outside withTransaction()`);
+      assert.equal(encryptCalls, 1, `${mode}: encryption must run exactly once even when transaction retries`);
+      assert.equal(seenStopCalls.length, 2, `${mode}: simulated retry should invoke handleStopForOperations twice`);
+      assert.deepEqual(seenStopCalls[0], seenStopCalls[1], `${mode}: all STOP IDs and encrypted payload must stay identical across retries`);
+      assert.equal(seenOptedOutTimelineIds.length, 2);
+      assert.equal(seenOptedOutTimelineIds[0], seenOptedOutTimelineIds[1], `${mode}: OPTED_OUT timeline ID must stay identical across retries`);
+      if (mode === "deterministic") {
+        assert.equal(seenInboxIds.length, 2);
+        assert.equal(seenInboxIds[0], seenInboxIds[1], "deterministic: inboxEventId must stay identical across retries");
+        assert.equal(seenInboundMessageIds.length, 2);
+        assert.equal(seenInboundMessageIds[0], seenInboundMessageIds[1], "deterministic: inboundMessageId must stay identical across retries");
+      } else {
+        assert.equal(seenExtractionTimelineIds.length, 2);
+        assert.equal(seenExtractionTimelineIds[0], seenExtractionTimelineIds[1], "model: EXTRACTION timeline ID must stay identical across retries");
+      }
+    }
+  });
+
+  it("deduplicates concurrent and duplicate STOP calls and blocks pending automated execution", async () => {
+    const store = new InMemoryConversationStore();
+    const cid = "c-stop-conc";
+    await store.withTransaction(async (tx) => {
+      await tx.createConversation({
+        id: cid,
+        tenant_id: "t1",
+        ndr_id: "NDR-STOP-CONC",
+        awb: "AWB-STOP-CONC",
+        brand_id: "b1",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+      await tx.createAuthorizationSnapshot({
+        id: "auth-pending-1",
+        tenant_id: "t1",
+        conversation_id: cid,
+        ndr_id: "NDR-STOP-CONC",
+        shipment_id: "AWB-STOP-CONC",
+        action: "reattempt",
+        confirmation_id: null,
+        confirmation_generation: null,
+        refusal_evidence_id: null,
+        serviceability_check_id: null,
+        source_event_id: "ev-pre",
+        initiated_by: "customer",
+        canonical_schema_version: "tms-payload-v1",
+        normalized_payload_hash: "h-pre",
+        status: "active",
+        conversation_version: 1,
+        expires_at: "2099-01-01T00:00:00.000Z",
+      });
+      await tx.createOperation({
+        id: "op-pending-1",
+        tenant_id: "t1",
+        conversation_id: cid,
+        shipment_id: "AWB-STOP-CONC",
+        action: "reattempt",
+        authorization_id: "auth-pending-1",
+        idempotency_key: "op:auth-pending-1",
+        canonical_schema_version: "tms-payload-v1",
+        normalized_payload_hash: "h-pre",
+        request_payload_encrypted: "enc-pre",
+        request_payload_hash: "h-pre",
+        status: "pending",
+        disposition: "none",
+        suppressed_by_withdrawal: false,
+        verification_status: "unverified",
+        tms_verified: false,
+        attempts: 0,
+        last_error_code: null,
+        next_action_at: new Date().toISOString(),
+      });
+      await tx.enqueueOutboxEvent({
+        id: "ob-pending-1",
+        tenant_id: "t1",
+        conversation_id: cid,
+        kind: "tms_operation",
+        operation_id: "op-pending-1",
+        message_id: null,
+        provider_idempotent: true,
+        dispatch_metadata: {},
+        status: "pending",
+        max_attempts: 3,
+        last_error_code: null,
+        next_run_at: new Date().toISOString(),
+      });
+    });
+
+    const orch = new ConversationOrchestrator({
+      store,
+      encryptOptOutPayload: (tenantId, authId, json) =>
+        `enc:${tenantId}:${authId}:${json}`,
+      llm: mockLlm({ ok: true, rawText: okReattemptRaw(1, "morning") }),
+    });
+
+    const [r1, r2] = await Promise.all([
+      orch.processInboundMessage({
+        tenantId: "t1",
+        conversationId: cid,
+        providerMessageId: "pm-stop-conc-1",
+        text: "STOP",
+        payloadHash: "h-sc-1",
+        rawTextEncrypted: "enc-1",
+      }),
+      orch.processInboundMessage({
+        tenantId: "t1",
+        conversationId: cid,
+        providerMessageId: "pm-stop-conc-2",
+        text: "STOP",
+        payloadHash: "h-sc-2",
+        rawTextEncrypted: "enc-2",
+      }),
+    ]);
+
+    assert.equal(r1.optedOut, true);
+    assert.equal(r2.optedOut, true);
+    assert.equal(r1.optOutOperationId, r2.optOutOperationId);
+
+    // Duplicate same message_id does not create another op
+    const dup = await orch.processInboundMessage({
+      tenantId: "t1",
+      conversationId: cid,
+      providerMessageId: "pm-stop-conc-1",
+      text: "STOP",
+      payloadHash: "h-sc-1",
+      rawTextEncrypted: "enc-1",
+    });
+    assert.equal(dup.deduplicated, true);
+
+    await store.withTransaction(async (tx) => {
+      const ops = await tx.listOperationsForConversation("t1", cid);
+      const optOuts = ops.filter((o) => o.action === "opt_out");
+      assert.equal(optOuts.length, 1, "Must create at most one shipment-level opt_out operation");
+      const reattempt = ops.find((o) => o.id === "op-pending-1");
+      assert.equal(reattempt?.status, "cancelled");
+
+      const claim = await tx.claimOutboxLeaseOnly({
+        tenantId: "t1",
+        workerId: "w-after-stop",
+        leaseDurationMs: 30_000,
+        targetOperationId: "op-pending-1",
+      });
+      assert.equal(claim.status, "idle", "Cancelled pending automated op must not be claimable after STOP");
+    });
+  });
 });

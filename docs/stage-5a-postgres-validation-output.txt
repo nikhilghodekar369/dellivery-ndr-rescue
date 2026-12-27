@@ -1,0 +1,14 @@
+(node:65199) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///Users/nikhil/Projects/dellivery-ndr-rescue/src/lib/db/pool.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to /Users/nikhil/Projects/dellivery-ndr-rescue/package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+PASS A-1: migrations 001-003 present and failing migration rolled back cleanly with zero partial DDL
+PASS B-1: tenant isolation and real PostgreSQL transaction rollback verified
+PASS C-1: concurrent STOP yielded 1 shipment-level opt_out, cancelled pending reattempt, and blocked claiming
+PASS D-1: address_update persisted serviceability_checks.source_version and prepared authorized operation in PG
+PASS D-2: RTO recordRefusalEvidence verified real AEAD JSON envelope in PG and rejected ambiguous refusal
+PASS E-1: G2 brand_configs persisted, tenant-isolated, and DB CHECKs rejected prohibited/invalid shapes
+PASS E-2: M5 OperationsReadRepository summary and filtered queue verified on real PG
+PASS F-1: AEAD wrong-key/AAD/malformed rejection, PII masking, and shared pool reuse/cleanup verified
+
+ALL 8 REAL POSTGRESQL 16.16 STAGE 5A CHECKS PASSED!

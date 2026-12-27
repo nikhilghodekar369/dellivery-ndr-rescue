@@ -207,7 +207,7 @@ function isTmsApiErrorLike(err: unknown): err is TmsApiError {
 
 export async function runSingleReconciliationStep(
   deps: ReconciliationDeps,
-  input: { tenantId: string }
+  input: { tenantId: string; targetOperationId?: string }
 ): Promise<ReconciliationStepResult> {
   const idGen = deps.idGen ?? randomUUID;
   const randomFn = deps.randomFn ?? Math.random;
@@ -222,6 +222,7 @@ export async function runSingleReconciliationStep(
       tenantId: input.tenantId,
       workerId: deps.workerId,
       leaseDurationMs: deps.leaseDurationMs,
+      ...(input.targetOperationId ? { targetOperationId: input.targetOperationId } : {}),
     })
   );
 

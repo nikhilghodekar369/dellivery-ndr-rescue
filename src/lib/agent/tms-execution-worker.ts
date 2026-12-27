@@ -69,6 +69,8 @@ export interface TmsExecutionDeps {
 export interface TmsExecutionStepInput {
   /** Scopes outbox polling; execution always trusts `tenant_id` on the claimed record. */
   tenantId: string;
+  /** Optional exact operation scope so synchronous callers only execute their own operation. */
+  targetOperationId?: string;
 }
 
 export type TmsExecutionStepOutcome =
@@ -261,6 +263,7 @@ export async function runSingleTmsExecutionStep(
       tenantId: input.tenantId,
       workerId: deps.workerId,
       leaseDurationMs: deps.leaseDurationMs,
+      ...(input.targetOperationId ? { targetOperationId: input.targetOperationId } : {}),
     })
   );
 

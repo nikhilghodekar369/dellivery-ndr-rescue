@@ -977,9 +977,44 @@ export class InMemoryConversationStore implements ConversationStore {
         }
         // Obtain the ACTUAL inbound message text from the source inbox event
         // via the trusted decryption boundary — never accept caller-supplied text.
-        const actualMessageText = this.decryptPayload(
+        // Supports canonical JSON envelopes `{ canonicalEventId, plaintext }` (matching Postgres)
+        // as well as legacy raw plaintext used by earlier unit tests.
+        const decryptedPayload = this.decryptPayload(
           sourceEvt.event_payload_encrypted
         );
+        let actualMessageText = decryptedPayload;
+        const trimmedPayload = decryptedPayload.trim();
+        if (trimmedPayload.startsWith("{")) {
+          let parsedEnvelope: unknown;
+          try {
+            parsedEnvelope = JSON.parse(trimmedPayload);
+          } catch {
+            throw new PersistenceInvariantError(
+              "Decrypted source inbox event payload is not valid JSON"
+            );
+          }
+          if (
+            !parsedEnvelope ||
+            typeof parsedEnvelope !== "object" ||
+            Array.isArray(parsedEnvelope) ||
+            typeof (parsedEnvelope as { plaintext?: unknown }).plaintext !==
+              "string"
+          ) {
+            throw new PersistenceInvariantError(
+              "Decrypted source inbox event payload must be a JSON object with a string plaintext field"
+            );
+          }
+          const envObj = parsedEnvelope as {
+            canonicalEventId?: unknown;
+            plaintext: string;
+          };
+          if (envObj.canonicalEventId !== sourceEvt.canonical_event_id) {
+            throw new PersistenceInvariantError(
+              "Decrypted source inbox event envelope canonicalEventId does not match persisted event"
+            );
+          }
+          actualMessageText = envObj.plaintext;
+        }
         const evaluation = evaluateExplicitRefusal(actualMessageText);
         if (!evaluation.explicitRefusal) {
           throw new PersistenceInvariantError(
@@ -2241,6 +2276,7 @@ export class InMemoryConversationStore implements ConversationStore {
         tenantId,
         workerId,
         leaseDurationMs,
+        targetOperationId,
       }): Promise<ClaimOutboxLeaseOnlyResult> => {
         if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) {
           throw new PersistenceInvariantError(
@@ -2251,6 +2287,7 @@ export class InMemoryConversationStore implements ConversationStore {
         const nowStr = new Date(nowMs).toISOString();
         for (const evt of this.outbox.values()) {
           if (evt.tenant_id !== tenantId || evt.kind !== "tms_operation") continue;
+          if (targetOperationId && evt.operation_id !== targetOperationId) continue;
           const isPendingDue =
             evt.status === "pending" && Date.parse(evt.next_run_at) <= nowMs;
           const isExpiredLease =
@@ -2503,6 +2540,7 @@ export class InMemoryConversationStore implements ConversationStore {
         tenantId,
         workerId,
         leaseDurationMs,
+        targetOperationId,
       }): Promise<ClaimReconciliationLeaseResult> => {
         if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) {
           throw new PersistenceInvariantError(
@@ -2513,6 +2551,7 @@ export class InMemoryConversationStore implements ConversationStore {
         const nowStr = new Date(nowMs).toISOString();
         for (const job of this.reconciliationJobs.values()) {
           if (job.tenant_id !== tenantId) continue;
+          if (targetOperationId && job.operation_id !== targetOperationId) continue;
           const isDue =
             (job.status === "verification_pending" || job.status === "unknown") &&
             Date.parse(job.next_run_at) <= nowMs;
