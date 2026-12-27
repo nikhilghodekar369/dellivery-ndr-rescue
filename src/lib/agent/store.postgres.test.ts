@@ -655,6 +655,7 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       if (sql.includes("UPDATE conversations")) {
         return { rows: [{ ...convRow, state: "OPTED_OUT", ai_paused: true, version: 2 }] };
       }
+      if (sql.includes("INSERT INTO operations")) return { rows: [{ id: "op:optout:ib-b4" }] };
       if (sql.includes("SELECT id FROM operations")) return { rows: [] };
       return { rows: [] };
     });
@@ -852,6 +853,19 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
       "pending_confirmations",
       "refusal_evidence",
     ]);
+
+    // Shipment-level advisory lock for opt_out must sit strictly between slot 2 (conversations) and slot 3 (operations)
+    const convLockIdx = mock.queries.findIndex(
+      (c) => c.sql.includes("FROM conversations") && c.sql.includes("FOR UPDATE")
+    );
+    const advisoryLockIdx = mock.queries.findIndex((c) =>
+      c.sql.includes("pg_advisory_xact_lock")
+    );
+    const opLockIdx = mock.queries.findIndex(
+      (c) => c.sql.includes("FROM operations") && c.sql.includes("FOR UPDATE")
+    );
+    assert.ok(advisoryLockIdx > convLockIdx, "advisory lock must follow conversation lock");
+    assert.ok(advisoryLockIdx < opLockIdx, "advisory lock must precede operations lock");
 
     // No FOR UPDATE query may happen after the first slot-9 inbox_events query
     const firstInboxIdx = mock.queries.findIndex((c) => c.sql.includes("inbox_events"));

@@ -1523,6 +1523,16 @@ export class PostgresConversationStore implements ConversationStore {
         const isStop =
           stopClassification === "explicit_stop" || stopClassification === "ambiguous_stop";
         if (isStop) {
+          // Shipment-level advisory lock for explicit_stop serializes cross-conversation
+          // opt_out uniqueness on (tenant_id, shipment_id) before slot-3 operations access.
+          // Acquired strictly between slot 2 (conversation) and slot 3 (operation) with no
+          // reverse lock-order dependency; preserves uq_opt_out_per_shipment constraint.
+          if (stopClassification === "explicit_stop") {
+            await client.query(
+              `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+              [`opt_out:${tenantId}:${conv.awb}`]
+            );
+          }
           // Rev 4 lock slot 3: operation
           await client.query(
             `SELECT id FROM operations
@@ -1833,11 +1843,13 @@ export class PostgresConversationStore implements ConversationStore {
                   finalConv.version,
                 ]
               );
-              await client.query(
+              const insOp = await client.query<{ id: string }>(
                 `INSERT INTO operations (
                    id, tenant_id, conversation_id, shipment_id, action, authorization_id,
                    idempotency_key, request_payload_encrypted, request_payload_hash, status
-                 ) VALUES ($1,$2,$3,$4,'opt_out',$5,$6,$7,$8,'pending')`,
+                 ) VALUES ($1,$2,$3,$4,'opt_out',$5,$6,$7,$8,'pending')
+                 ON CONFLICT (tenant_id, shipment_id) WHERE action = 'opt_out' DO NOTHING
+                 RETURNING id`,
                 [
                   opId,
                   tenantId,
@@ -1849,27 +1861,37 @@ export class PostgresConversationStore implements ConversationStore {
                   optOutEmptyPayloadHash,
                 ]
               );
-              await client.query(
-                `INSERT INTO outbox_events (
-                   id, tenant_id, conversation_id, kind, operation_id, message_id,
-                   provider_idempotent, status, max_attempts, next_run_at
-                 ) VALUES ($1,$2,$3,'tms_operation',$4,NULL,TRUE,'pending',5,clock_timestamp())`,
-                [obId, tenantId, conversationId, opId]
-              );
-              if (timelineEventId) {
-                await client.query(
-                  `INSERT INTO timeline_events (id, tenant_id, conversation_id, awb, event_type, payload)
-                   VALUES ($1,$2,$3,$4,'ACTION_PENDING',$5::jsonb)`,
-                  [
-                    timelineEventId,
-                    tenantId,
-                    conversationId,
-                    conv.awb,
-                    JSON.stringify({ action: "opt_out", operation_id: opId, idempotency_key: idemKey }),
-                  ]
+              if (!insOp.rows[0]) {
+                const winner = await client.query<{ id: string }>(
+                  `SELECT id FROM operations
+                   WHERE tenant_id = $1 AND shipment_id = $2 AND action = 'opt_out'
+                   LIMIT 1`,
+                  [tenantId, conv.awb]
                 );
+                optOutOperationId = winner.rows[0]?.id ?? null;
+              } else {
+                await client.query(
+                  `INSERT INTO outbox_events (
+                     id, tenant_id, conversation_id, kind, operation_id, message_id,
+                     provider_idempotent, status, max_attempts, next_run_at
+                   ) VALUES ($1,$2,$3,'tms_operation',$4,NULL,TRUE,'pending',5,clock_timestamp())`,
+                  [obId, tenantId, conversationId, opId]
+                );
+                if (timelineEventId) {
+                  await client.query(
+                    `INSERT INTO timeline_events (id, tenant_id, conversation_id, awb, event_type, payload)
+                     VALUES ($1,$2,$3,$4,'ACTION_PENDING',$5::jsonb)`,
+                    [
+                      timelineEventId,
+                      tenantId,
+                      conversationId,
+                      conv.awb,
+                      JSON.stringify({ action: "opt_out", operation_id: opId, idempotency_key: idemKey }),
+                    ]
+                  );
+                }
+                optOutOperationId = opId;
               }
-              optOutOperationId = opId;
             }
           }
         }
