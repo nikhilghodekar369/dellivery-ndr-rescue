@@ -21,10 +21,16 @@ import {
   type AttemptExternalResultConflictResolutionRecord,
   type AttemptExternalResultRecord,
   type ClaimOutboxLeaseOnlyResult,
+  type ClaimOutboundMessageLeaseResult,
   type ClaimReconciliationLeaseResult,
   type ConversationStore,
+  type DeliveryReceiptStatus,
   type EvidenceClassification,
   type ExternalResultCategory,
+  type OutboundDeliveryStatus,
+  type OutboundProviderAttemptRecord,
+  type ProviderDeliveryReceiptRecord,
+  type DeliveryReceiptConflictRecord,
   type ReadBackObservationRecord,
   type ReconciliationJobRecord,
   type ReconciliationStatus,
@@ -73,6 +79,9 @@ export class InMemoryConversationStore implements ConversationStore {
   private externalResultConflictResolutions = new Map<string, AttemptExternalResultConflictResolutionRecord>();
   private reconciliationJobs = new Map<string, ReconciliationJobRecord>();
   private readBackObservations = new Map<string, ReadBackObservationRecord>();
+  private outboundAttempts = new Map<string, OutboundProviderAttemptRecord>();
+  private deliveryReceipts = new Map<string, ProviderDeliveryReceiptRecord>();
+  private deliveryReceiptConflicts = new Map<string, DeliveryReceiptConflictRecord>();
   private outbox = new Map<string, OutboxEventRecord>();
   private reminders = new Map<string, ReminderJobRecord>();
   private timeline: TimelineEventRecord[] = [];
@@ -113,6 +122,9 @@ export class InMemoryConversationStore implements ConversationStore {
       externalResultConflictResolutions: clone(this.externalResultConflictResolutions),
       reconciliationJobs: clone(this.reconciliationJobs),
       readBackObservations: clone(this.readBackObservations),
+      outboundAttempts: clone(this.outboundAttempts),
+      deliveryReceipts: clone(this.deliveryReceipts),
+      deliveryReceiptConflicts: clone(this.deliveryReceiptConflicts),
       outbox: clone(this.outbox),
       reminders: clone(this.reminders),
       timeline: clone(this.timeline),
@@ -136,6 +148,9 @@ export class InMemoryConversationStore implements ConversationStore {
       this.externalResultConflictResolutions = snap.externalResultConflictResolutions;
       this.reconciliationJobs = snap.reconciliationJobs;
       this.readBackObservations = snap.readBackObservations;
+      this.outboundAttempts = snap.outboundAttempts;
+      this.deliveryReceipts = snap.deliveryReceipts;
+      this.deliveryReceiptConflicts = snap.deliveryReceiptConflicts;
       this.outbox = snap.outbox;
       this.reminders = snap.reminders;
       this.timeline = snap.timeline;
@@ -718,19 +733,35 @@ export class InMemoryConversationStore implements ConversationStore {
       appendMessage: async (msg) => {
         assertConversationForTenant(msg.tenant_id, msg.conversation_id);
         assertUniqueId(this.messages, msg.id, "message");
-        for (const existing of this.messages.values()) {
-          if (
-            existing.tenant_id === msg.tenant_id &&
-            existing.direction === msg.direction &&
-            existing.provider_message_id === msg.provider_message_id
-          ) {
-            if (existing.conversation_id !== msg.conversation_id) {
-              throw new ConversationRoutingConflictError();
+        if (msg.direction === "inbound" && !msg.provider_message_id) {
+          throw new PersistenceInvariantError(
+            "Inbound message requires a non-empty provider_message_id"
+          );
+        }
+        if (msg.provider_message_id !== null) {
+          const providerName = msg.provider_name ?? "default";
+          for (const existing of this.messages.values()) {
+            if (
+              existing.tenant_id === msg.tenant_id &&
+              existing.direction === msg.direction &&
+              existing.provider_message_id === msg.provider_message_id &&
+              (existing.provider_name ?? "default") === providerName
+            ) {
+              if (existing.conversation_id !== msg.conversation_id) {
+                throw new ConversationRoutingConflictError();
+              }
+              return { inserted: false, record: clone(existing) };
             }
-            return { inserted: false, record: clone(existing) };
           }
         }
-        const record: MessageRecord = { ...clone(msg), created_at: nowIso() };
+        const record: MessageRecord = {
+          ...clone(msg),
+          delivery_status:
+            msg.delivery_status ?? (msg.direction === "outbound" ? "pending" : undefined),
+          suppressed_by_control: msg.suppressed_by_control ?? false,
+          version: msg.version ?? 1,
+          created_at: nowIso(),
+        };
         this.messages.set(record.id, record);
         return { inserted: true, record: clone(record) };
       },
@@ -2879,6 +2910,709 @@ export class InMemoryConversationStore implements ConversationStore {
         };
         this.timeline.push(record);
         return clone(record);
+      },
+
+      // -------------------------------------------------------------------
+      // Stage 3D-2: Messaging & reminder persistence extensions
+      // -------------------------------------------------------------------
+      getMessageById: async (tenantId, messageId) => {
+        const msg = this.messages.get(messageId);
+        return msg && msg.tenant_id === tenantId ? clone(msg) : null;
+      },
+
+      getMessageByProviderId: async (tenantId, providerName, providerMessageId) => {
+        for (const msg of this.messages.values()) {
+          if (
+            msg.tenant_id === tenantId &&
+            (msg.provider_name ?? "default") === providerName &&
+            msg.provider_message_id === providerMessageId
+          ) {
+            return clone(msg);
+          }
+        }
+        return null;
+      },
+
+      claimOutboundMessageLeaseOnly: async ({
+        tenantId,
+        workerId,
+        leaseDurationMs,
+      }): Promise<ClaimOutboundMessageLeaseResult> => {
+        if (!Number.isFinite(leaseDurationMs) || leaseDurationMs <= 0) {
+          throw new PersistenceInvariantError(
+            "leaseDurationMs must be a positive finite number"
+          );
+        }
+        const nowMs = this.nowFn().getTime();
+        const nowStr = new Date(nowMs).toISOString();
+        for (const evt of this.outbox.values()) {
+          // Strictly outbound_message only — never touches tms_operation rows.
+          if (evt.tenant_id !== tenantId || evt.kind !== "outbound_message") continue;
+          const isPendingDue =
+            evt.status === "pending" && Date.parse(evt.next_run_at) <= nowMs;
+          const isExpiredLease =
+            evt.status === "in_flight" &&
+            evt.lease_expires_at !== null &&
+            Date.parse(evt.lease_expires_at) <= nowMs;
+
+          if (!isPendingDue && !isExpiredLease) continue;
+
+          if (evt.attempts >= evt.max_attempts) {
+            evt.status = "dead_letter";
+            evt.last_error_code = "MAX_ATTEMPTS_EXHAUSTED";
+            evt.lease_owner = null;
+            evt.lease_expires_at = null;
+            evt.updated_at = nowStr;
+            return {
+              status: "max_attempts_exhausted",
+              outboxId: evt.id,
+              messageId: evt.message_id ?? "",
+              conversationId: evt.conversation_id,
+            };
+          }
+
+          evt.status = "in_flight";
+          evt.attempts += 1;
+          evt.lease_owner = workerId;
+          evt.lease_token += 1;
+          evt.lease_expires_at = new Date(nowMs + leaseDurationMs).toISOString();
+          evt.updated_at = nowStr;
+          return { status: "claimed", outbox: clone(evt) };
+        }
+        return { status: "idle" };
+      },
+
+      authorizeOutboundAttemptAtomic: async ({
+        tenantId,
+        conversationId,
+        messageId,
+        outboxId,
+        attemptId,
+        claim,
+        payloadHash,
+        expectedMessageVersion,
+        providerName,
+        providerSupportsIdempotency,
+        idempotencyKey,
+        idempotencyRetentionExpiresAt,
+      }) => {
+        // Global lock order: conversation -> message -> outbox
+        const nowMs = this.nowFn().getTime();
+        const ts = new Date(nowMs).toISOString();
+        const conv = this.conversations.get(conversationId);
+        const msg = this.messages.get(messageId);
+        const evt = this.outbox.get(outboxId);
+
+        if (!conv || conv.tenant_id !== tenantId) {
+          return { authorized: false as const, reason: "CONVERSATION_NOT_FOUND" };
+        }
+        if (
+          !msg ||
+          msg.tenant_id !== tenantId ||
+          msg.conversation_id !== conversationId ||
+          msg.direction !== "outbound"
+        ) {
+          return { authorized: false as const, reason: "MESSAGE_NOT_FOUND" };
+        }
+        if (
+          !evt ||
+          evt.tenant_id !== tenantId ||
+          evt.conversation_id !== conversationId ||
+          evt.kind !== "outbound_message" ||
+          evt.message_id !== messageId ||
+          evt.status !== "in_flight" ||
+          evt.lease_owner !== claim.workerId ||
+          evt.lease_token !== claim.leaseToken ||
+          evt.lease_expires_at === null ||
+          Date.parse(evt.lease_expires_at) <= nowMs
+        ) {
+          return { authorized: false as const, reason: "STALE_OR_INVALID_LEASE" };
+        }
+        if (
+          expectedMessageVersion !== undefined &&
+          (msg.version ?? 1) !== expectedMessageVersion
+        ) {
+          return { authorized: false as const, reason: "MESSAGE_VERSION_CONFLICT" };
+        }
+        if (
+          conv.state === "OPTED_OUT" ||
+          conv.state === "HUMAN_TAKEOVER" ||
+          conv.state === "RESOLVED" ||
+          conv.state === "CLOSED" ||
+          conv.state === "FAILED" ||
+          conv.ai_paused ||
+          msg.suppressed_by_control
+        ) {
+          return { authorized: false as const, reason: "SUPPRESSED_BY_CONTROL" };
+        }
+        if (
+          msg.delivery_status === "accepted" ||
+          msg.delivery_status === "delivered" ||
+          msg.delivery_status === "read" ||
+          msg.delivery_status === "cancelled" ||
+          msg.delivery_status === "failed"
+        ) {
+          return { authorized: false as const, reason: "MESSAGE_NOT_DISPATCHABLE" };
+        }
+
+        const msgProvider = msg.provider_name ?? "default";
+        const resolvedProvider = providerName ?? msgProvider;
+        if (msg.provider_name && providerName && providerName !== msg.provider_name) {
+          return { authorized: false as const, reason: "PROVIDER_MISMATCH" };
+        }
+
+        const existingAttempts: OutboundProviderAttemptRecord[] = [];
+        for (const a of this.outboundAttempts.values()) {
+          if (a.tenant_id === tenantId && a.message_id === messageId) {
+            existingAttempts.push(a);
+          }
+        }
+        existingAttempts.sort((a, b) => a.attempt_number - b.attempt_number);
+
+        // Reject if any prior attempt is unresolved (started_authorized) or already accepted
+        for (const a of existingAttempts) {
+          if (a.result_category === "started_authorized") {
+            return { authorized: false as const, reason: "UNRESOLVED_ATTEMPT_EXISTS" };
+          }
+          if (a.result_category === "accepted") {
+            return { authorized: false as const, reason: "ALREADY_ACCEPTED" };
+          }
+        }
+
+        const lastAttempt = existingAttempts[existingAttempts.length - 1];
+        let persistedSupportsIdemp = providerSupportsIdempotency;
+        let persistedKey = idempotencyKey ?? null;
+        let persistedRetention = idempotencyRetentionExpiresAt ?? null;
+
+        if (lastAttempt) {
+          if (lastAttempt.provider_name !== resolvedProvider) {
+            return { authorized: false as const, reason: "PROVIDER_MISMATCH" };
+          }
+          if (lastAttempt.payload_hash !== payloadHash) {
+            return { authorized: false as const, reason: "PAYLOAD_HASH_MISMATCH" };
+          }
+          if (lastAttempt.result_category !== "retryable_no_mutation") {
+            // Uncertain / prior-dispatched retry MUST reuse the LATEST uncertain attempt's immutable guarantees.
+            // Earlier retryable_no_mutation attempts must never supply guarantees for a later uncertain attempt.
+            if (
+              lastAttempt.provider_supports_idempotency !== true ||
+              providerSupportsIdempotency === false
+            ) {
+              return { authorized: false as const, reason: "PROVIDER_IDEMPOTENCY_UNSUPPORTED" };
+            }
+            const prevKey = lastAttempt.idempotency_key ?? null;
+            const nextKey = idempotencyKey ?? null;
+            if (!prevKey || !nextKey || prevKey !== nextKey) {
+              return { authorized: false as const, reason: "IDEMPOTENCY_KEY_MISMATCH" };
+            }
+            const prevRet = lastAttempt.idempotency_retention_expires_at ?? null;
+            if (!prevRet || !Number.isFinite(Date.parse(prevRet)) || Date.parse(prevRet) <= nowMs) {
+              return { authorized: false as const, reason: "IDEMPOTENCY_RETENTION_EXPIRED" };
+            }
+            persistedSupportsIdemp = true;
+            persistedKey = prevKey;
+            persistedRetention = prevRet;
+          }
+        }
+
+        const maxAtt = lastAttempt ? lastAttempt.attempt_number : 0;
+        assertUniqueId(this.outboundAttempts, attemptId, "outbound_attempt");
+
+        const attempt: OutboundProviderAttemptRecord = {
+          attempt_id: attemptId,
+          tenant_id: tenantId,
+          conversation_id: conversationId,
+          message_id: messageId,
+          outbox_id: outboxId,
+          attempt_number: maxAtt + 1,
+          lease_owner: claim.workerId,
+          lease_token: claim.leaseToken,
+          payload_hash: payloadHash,
+          dispatch_authorized_at: ts,
+          result_category: "started_authorized",
+          provider_message_id: null,
+          safe_error_code: null,
+          response_received_at: null,
+          provider_name: resolvedProvider,
+          provider_supports_idempotency: persistedSupportsIdemp,
+          idempotency_key: persistedKey,
+          idempotency_retention_expires_at: persistedRetention,
+          created_at: ts,
+        };
+        this.outboundAttempts.set(attempt.attempt_id, attempt);
+        msg.provider_name = msg.provider_name ?? resolvedProvider;
+        msg.dispatch_authorized_at = msg.dispatch_authorized_at ?? ts;
+        msg.delivery_status = "in_flight";
+        msg.version = (msg.version ?? 1) + 1;
+        return { authorized: true as const, attempt: clone(attempt), message: clone(msg) };
+      },
+
+      recordOutboundAttemptResult: async ({
+        tenantId,
+        attemptId,
+        messageId,
+        outboxId,
+        claim,
+        resultCategory,
+        providerName,
+        providerMessageId,
+        errorCode,
+        responseReceivedAt,
+        retryAfterMs,
+      }) => {
+        const attempt = this.outboundAttempts.get(attemptId);
+        if (
+          !attempt ||
+          attempt.tenant_id !== tenantId ||
+          attempt.message_id !== messageId ||
+          attempt.outbox_id !== outboxId
+        ) {
+          throw new PersistenceInvariantError("Outbound attempt not found for tenant/message/outbox");
+        }
+        if (attempt.result_category !== "started_authorized") {
+          return { applied: false, attempt: clone(attempt), correlatedReceiptIds: [] };
+        }
+        const msg = this.messages.get(messageId);
+        const evt = this.outbox.get(outboxId);
+        if (!msg || !evt || msg.tenant_id !== tenantId || evt.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Message or outbox not found for tenant");
+        }
+        const nowMs = this.nowFn().getTime();
+        const ts = new Date(nowMs).toISOString();
+        const pName = providerName ?? attempt.provider_name;
+        if (pName !== attempt.provider_name || (msg.provider_name && msg.provider_name !== pName)) {
+          throw new PersistenceInvariantError("Provider identity mismatch for outbound attempt result");
+        }
+
+        attempt.result_category = resultCategory;
+        attempt.provider_message_id = providerMessageId ?? null;
+        attempt.safe_error_code = errorCode ?? null;
+        attempt.response_received_at = responseReceivedAt;
+
+        const leaseValid =
+          evt.status === "in_flight" &&
+          evt.lease_owner === claim.workerId &&
+          evt.lease_token === claim.leaseToken &&
+          evt.lease_expires_at !== null &&
+          Date.parse(evt.lease_expires_at) > nowMs;
+
+        if (!leaseValid) {
+          return { applied: false, attempt: clone(attempt), correlatedReceiptIds: [] };
+        }
+
+        const correlatedReceiptIds: string[] = [];
+        if (resultCategory === "accepted" && providerMessageId) {
+          for (const other of this.messages.values()) {
+            if (
+              other.id !== msg.id &&
+              other.tenant_id === tenantId &&
+              (other.provider_name ?? "default") === pName &&
+              other.provider_message_id === providerMessageId
+            ) {
+              throw new PersistenceInvariantError(
+                "Duplicate (tenant_id, provider_name, provider_message_id)"
+              );
+            }
+          }
+          msg.provider_name = pName;
+          msg.provider_message_id = providerMessageId;
+          msg.delivery_status = "accepted";
+          msg.accepted_at = msg.accepted_at ?? responseReceivedAt;
+          msg.version = (msg.version ?? 1) + 1;
+          evt.status = "sent";
+          evt.lease_owner = null;
+          evt.lease_expires_at = null;
+          evt.updated_at = ts;
+
+          const rank: Record<OutboundDeliveryStatus, number> = {
+            pending: 0,
+            retry_pending: 0,
+            cancelled: 0,
+            in_flight: 1,
+            unknown: 1,
+            failed: 2,
+            accepted: 3,
+            delivered: 4,
+            read: 5,
+          };
+          for (const rec of this.deliveryReceipts.values()) {
+            if (
+              rec.tenant_id === tenantId &&
+              rec.provider_name === pName &&
+              rec.provider_message_id === providerMessageId &&
+              rec.correlation_state === "unmatched"
+            ) {
+              rec.message_id = msg.id;
+              rec.correlation_state = "matched";
+              correlatedReceiptIds.push(rec.id);
+              if (rank[rec.status] > rank[msg.delivery_status ?? "pending"]) {
+                msg.delivery_status = rec.status;
+                if (rec.status === "delivered") msg.delivered_at = rec.occurred_at ?? rec.received_at;
+                if (rec.status === "read") msg.read_at = rec.occurred_at ?? rec.received_at;
+              }
+            }
+          }
+        } else if (resultCategory === "retryable_no_mutation") {
+          msg.delivery_status = "retry_pending";
+          msg.last_error_code = errorCode ?? null;
+          msg.version = (msg.version ?? 1) + 1;
+          evt.status = "pending";
+          evt.next_run_at = new Date(nowMs + (retryAfterMs ?? 60_000)).toISOString();
+          evt.lease_owner = null;
+          evt.lease_expires_at = null;
+          evt.last_error_code = errorCode ?? null;
+          evt.updated_at = ts;
+        } else if (resultCategory === "failed_permanent") {
+          msg.delivery_status = "failed";
+          msg.last_error_code = errorCode ?? null;
+          msg.version = (msg.version ?? 1) + 1;
+          evt.status = "failed";
+          evt.lease_owner = null;
+          evt.lease_expires_at = null;
+          evt.last_error_code = errorCode ?? null;
+          evt.updated_at = ts;
+        } else {
+          msg.delivery_status = "unknown";
+          msg.last_error_code = errorCode ?? null;
+          msg.version = (msg.version ?? 1) + 1;
+          evt.status = "unknown";
+          evt.lease_owner = null;
+          evt.lease_expires_at = null;
+          evt.last_error_code = errorCode ?? null;
+          evt.updated_at = ts;
+        }
+        return { applied: true, attempt: clone(attempt), correlatedReceiptIds };
+      },
+
+      listOutboundAttempts: async (tenantId, messageId) => {
+        const out: OutboundProviderAttemptRecord[] = [];
+        for (const a of this.outboundAttempts.values()) {
+          if (a.tenant_id === tenantId && a.message_id === messageId) out.push(clone(a));
+        }
+        return out.sort((a, b) => a.attempt_number - b.attempt_number);
+      },
+
+      recordDeliveryReceipt: async ({
+        id,
+        tenantId,
+        providerName,
+        providerReceiptId,
+        providerMessageId,
+        status,
+        payloadFingerprint,
+        occurredAt,
+        errorCode,
+      }) => {
+        for (const existing of this.deliveryReceipts.values()) {
+          if (
+            existing.tenant_id === tenantId &&
+            existing.provider_name === providerName &&
+            existing.provider_receipt_id === providerReceiptId
+          ) {
+            if (existing.payload_fingerprint === payloadFingerprint) {
+              return { result: "duplicate_idempotent" as const, receipt: clone(existing) };
+            }
+            const conflictId = `${id}:conflict:${this.deliveryReceiptConflicts.size + 1}`;
+            this.deliveryReceiptConflicts.set(conflictId, {
+              id: conflictId,
+              tenant_id: tenantId,
+              provider_name: providerName,
+              provider_receipt_id: providerReceiptId,
+              original_fingerprint: existing.payload_fingerprint,
+              conflicting_fingerprint: payloadFingerprint,
+              received_at: nowIso(),
+            });
+            return { result: "conflict" as const, receipt: clone(existing) };
+          }
+        }
+        const ts = nowIso();
+        let matchedMsg: MessageRecord | undefined;
+        for (const m of this.messages.values()) {
+          if (
+            m.tenant_id === tenantId &&
+            (m.provider_name ?? "default") === providerName &&
+            m.provider_message_id === providerMessageId
+          ) {
+            matchedMsg = m;
+            break;
+          }
+        }
+        const record: ProviderDeliveryReceiptRecord = {
+          id,
+          tenant_id: tenantId,
+          provider_name: providerName,
+          provider_receipt_id: providerReceiptId,
+          provider_message_id: providerMessageId,
+          message_id: matchedMsg?.id ?? null,
+          status,
+          payload_fingerprint: payloadFingerprint,
+          correlation_state: matchedMsg ? "matched" : "unmatched",
+          occurred_at: occurredAt ?? null,
+          safe_error_code: errorCode ?? null,
+          received_at: ts,
+        };
+        this.deliveryReceipts.set(record.id, record);
+
+        if (matchedMsg) {
+          const rank: Record<OutboundDeliveryStatus, number> = {
+            pending: 0,
+            retry_pending: 0,
+            cancelled: 0,
+            in_flight: 1,
+            unknown: 1,
+            failed: 2,
+            accepted: 3,
+            delivered: 4,
+            read: 5,
+          };
+          const currentRank = rank[matchedMsg.delivery_status ?? "pending"];
+          if (rank[status] > currentRank) {
+            matchedMsg.delivery_status = status;
+            if (status === "accepted") matchedMsg.accepted_at = matchedMsg.accepted_at ?? occurredAt ?? ts;
+            if (status === "delivered") matchedMsg.delivered_at = occurredAt ?? ts;
+            if (status === "read") matchedMsg.read_at = occurredAt ?? ts;
+            if (status === "failed") matchedMsg.last_error_code = errorCode ?? null;
+            matchedMsg.version = (matchedMsg.version ?? 1) + 1;
+          }
+          return { result: "inserted_matched" as const, receipt: clone(record) };
+        }
+        return { result: "inserted_unmatched" as const, receipt: clone(record) };
+      },
+
+      listUnmatchedDeliveryReceipts: async (tenantId, providerName) => {
+        const out: ProviderDeliveryReceiptRecord[] = [];
+        for (const r of this.deliveryReceipts.values()) {
+          if (
+            r.tenant_id === tenantId &&
+            r.provider_name === providerName &&
+            r.correlation_state === "unmatched"
+          ) {
+            out.push(clone(r));
+          }
+        }
+        return out;
+      },
+
+      listDeliveryReceiptConflicts: async (tenantId, providerName) => {
+        const out: DeliveryReceiptConflictRecord[] = [];
+        for (const c of this.deliveryReceiptConflicts.values()) {
+          if (
+            c.tenant_id === tenantId &&
+            (providerName === undefined || c.provider_name === providerName)
+          ) {
+            out.push(clone(c));
+          }
+        }
+        return out;
+      },
+
+      correlateAcceptedOutboundAttempt: async ({
+        tenantId,
+        attemptId,
+        messageId,
+        outboxId,
+        providerName,
+      }) => {
+        const attempt = this.outboundAttempts.get(attemptId);
+        if (
+          !attempt ||
+          attempt.tenant_id !== tenantId ||
+          attempt.message_id !== messageId ||
+          attempt.outbox_id !== outboxId
+        ) {
+          throw new PersistenceInvariantError("Outbound attempt not found for correlation");
+        }
+        if (attempt.result_category !== "accepted" || !attempt.provider_message_id) {
+          throw new PersistenceInvariantError("Attempt must be accepted with provider_message_id");
+        }
+        const msg = this.messages.get(messageId);
+        const evt = this.outbox.get(outboxId);
+        if (!msg || !evt || msg.tenant_id !== tenantId || evt.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Message or outbox not found for tenant");
+        }
+        const ts = nowIso();
+        const pName = providerName ?? attempt.provider_name;
+        if (pName !== attempt.provider_name || (msg.provider_name && msg.provider_name !== pName)) {
+          throw new PersistenceInvariantError("Provider identity mismatch for outbound attempt correlation");
+        }
+        if (
+          msg.provider_message_id !== null &&
+          msg.provider_message_id !== attempt.provider_message_id
+        ) {
+          throw new PersistenceInvariantError(
+            "Message already correlated to a different provider_message_id"
+          );
+        }
+        for (const other of this.messages.values()) {
+          if (
+            other.id !== msg.id &&
+            other.tenant_id === tenantId &&
+            (other.provider_name ?? "default") === pName &&
+            other.provider_message_id === attempt.provider_message_id
+          ) {
+            throw new PersistenceInvariantError(
+              "Duplicate (tenant_id, provider_name, provider_message_id)"
+            );
+          }
+        }
+        const correlatedReceiptIds: string[] = [];
+
+        msg.provider_name = pName;
+        msg.provider_message_id = attempt.provider_message_id;
+        if (
+          msg.delivery_status !== "delivered" &&
+          msg.delivery_status !== "read"
+        ) {
+          msg.delivery_status = "accepted";
+        }
+        msg.accepted_at = msg.accepted_at ?? attempt.response_received_at ?? ts;
+        msg.version = (msg.version ?? 1) + 1;
+
+        if (evt.status !== "sent") {
+          evt.status = "sent";
+          evt.lease_owner = null;
+          evt.lease_expires_at = null;
+          evt.updated_at = ts;
+        }
+
+        const rank: Record<OutboundDeliveryStatus, number> = {
+          pending: 0,
+          retry_pending: 0,
+          cancelled: 0,
+          in_flight: 1,
+          unknown: 1,
+          failed: 2,
+          accepted: 3,
+          delivered: 4,
+          read: 5,
+        };
+        for (const rec of this.deliveryReceipts.values()) {
+          if (
+            rec.tenant_id === tenantId &&
+            rec.provider_name === pName &&
+            rec.provider_message_id === attempt.provider_message_id &&
+            rec.correlation_state === "unmatched"
+          ) {
+            rec.message_id = msg.id;
+            rec.correlation_state = "matched";
+            correlatedReceiptIds.push(rec.id);
+            if (rank[rec.status] > rank[msg.delivery_status ?? "pending"]) {
+              msg.delivery_status = rec.status;
+              if (rec.status === "delivered") msg.delivered_at = rec.occurred_at ?? rec.received_at;
+              if (rec.status === "read") msg.read_at = rec.occurred_at ?? rec.received_at;
+            }
+          }
+        }
+        return { correlated: true, correlatedReceiptIds, message: clone(msg) };
+      },
+
+      cancelEligibleRemindersOnInboundReply: async ({ tenantId, conversationId }) => {
+        assertConversationForTenant(tenantId, conversationId);
+        const ts = nowIso();
+        const cancelledReminderIds: string[] = [];
+        const cancelledOutboxIds: string[] = [];
+        const alreadyAuthorizedMessageIds: string[] = [];
+
+        for (const rem of this.reminders.values()) {
+          if (rem.tenant_id !== tenantId || rem.conversation_id !== conversationId) continue;
+          if (rem.status === "cancelled" || rem.status === "sent") continue;
+          const outbox = rem.outbox_event_id ? this.outbox.get(rem.outbox_event_id) : undefined;
+          const msg = outbox?.message_id ? this.messages.get(outbox.message_id) : undefined;
+
+          if (msg?.dispatch_authorized_at) {
+            msg.suppressed_by_control = true;
+            alreadyAuthorizedMessageIds.push(msg.id);
+            continue;
+          }
+
+          rem.status = "cancelled";
+          rem.lease_owner = null;
+          rem.lease_expires_at = null;
+          rem.updated_at = ts;
+          cancelledReminderIds.push(rem.id);
+
+          if (outbox && outbox.status !== "cancelled" && outbox.status !== "sent") {
+            outbox.status = "cancelled";
+            outbox.lease_owner = null;
+            outbox.lease_expires_at = null;
+            outbox.updated_at = ts;
+            cancelledOutboxIds.push(outbox.id);
+          }
+          if (msg && !msg.dispatch_authorized_at) {
+            msg.delivery_status = "cancelled";
+            msg.suppressed_by_control = true;
+            msg.version = (msg.version ?? 1) + 1;
+          }
+        }
+        return { cancelledReminderIds, cancelledOutboxIds, alreadyAuthorizedMessageIds };
+      },
+
+      applyControlWithdrawalToOutbound: async ({ tenantId, conversationId }) => {
+        assertConversationForTenant(tenantId, conversationId);
+        const ts = nowIso();
+        const cancelledMessageIds: string[] = [];
+        const cancelledOutboxIds: string[] = [];
+        const cancelledReminderIds: string[] = [];
+        const suppressedInFlightMessageIds: string[] = [];
+
+        for (const rem of this.reminders.values()) {
+          if (rem.tenant_id !== tenantId || rem.conversation_id !== conversationId) continue;
+          if (rem.status === "pending" || rem.status === "in_flight" || rem.status === "enqueued") {
+            const ob = rem.outbox_event_id ? this.outbox.get(rem.outbox_event_id) : undefined;
+            const msg = ob?.message_id ? this.messages.get(ob.message_id) : undefined;
+            if (!msg?.dispatch_authorized_at) {
+              rem.status = "cancelled";
+              rem.lease_owner = null;
+              rem.lease_expires_at = null;
+              rem.updated_at = ts;
+              cancelledReminderIds.push(rem.id);
+            }
+          }
+        }
+
+        for (const msg of this.messages.values()) {
+          if (
+            msg.tenant_id !== tenantId ||
+            msg.conversation_id !== conversationId ||
+            msg.direction !== "outbound"
+          ) {
+            continue;
+          }
+          if (
+            msg.delivery_status === "accepted" ||
+            msg.delivery_status === "delivered" ||
+            msg.delivery_status === "read" ||
+            msg.delivery_status === "cancelled" ||
+            msg.delivery_status === "failed"
+          ) {
+            continue;
+          }
+          msg.suppressed_by_control = true;
+          const ob = [...this.outbox.values()].find(
+            (e) => e.tenant_id === tenantId && e.kind === "outbound_message" && e.message_id === msg.id
+          );
+          if (!msg.dispatch_authorized_at) {
+            msg.delivery_status = "cancelled";
+            msg.version = (msg.version ?? 1) + 1;
+            cancelledMessageIds.push(msg.id);
+            if (ob && ob.status !== "cancelled") {
+              ob.status = "cancelled";
+              ob.lease_owner = null;
+              ob.lease_expires_at = null;
+              ob.updated_at = ts;
+              cancelledOutboxIds.push(ob.id);
+            }
+          } else {
+            msg.version = (msg.version ?? 1) + 1;
+            suppressedInFlightMessageIds.push(msg.id);
+          }
+        }
+        return {
+          cancelledMessageIds,
+          cancelledOutboxIds,
+          cancelledReminderIds,
+          suppressedInFlightMessageIds,
+        };
       },
     };
   }

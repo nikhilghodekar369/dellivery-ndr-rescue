@@ -295,14 +295,106 @@ export type InboxClaimCompletionStatus =
   | "superseded"
   | "failed";
 
+export type OutboundDeliveryStatus =
+  | "pending"
+  | "in_flight"
+  | "accepted"
+  | "delivered"
+  | "read"
+  | "retry_pending"
+  | "unknown"
+  | "failed"
+  | "cancelled";
+
+export type OutboundAttemptResultCategory =
+  | "started_authorized"
+  | "accepted"
+  | "retryable_no_mutation"
+  | "failed_permanent"
+  | "unknown";
+
+export type DeliveryReceiptStatus =
+  | "accepted"
+  | "delivered"
+  | "read"
+  | "failed";
+
+export interface OutboundProviderAttemptRecord {
+  attempt_id: string;
+  tenant_id: string;
+  conversation_id: string;
+  message_id: string;
+  outbox_id: string;
+  attempt_number: number;
+  lease_owner: string;
+  lease_token: number;
+  payload_hash: string;
+  dispatch_authorized_at: string;
+  result_category: OutboundAttemptResultCategory;
+  provider_message_id: string | null;
+  safe_error_code: string | null;
+  response_received_at: string | null;
+  provider_name: string;
+  provider_supports_idempotency?: boolean;
+  idempotency_key?: string | null;
+  idempotency_retention_expires_at?: string | null;
+  created_at: string;
+}
+
+export interface ProviderDeliveryReceiptRecord {
+  id: string;
+  tenant_id: string;
+  provider_name: string;
+  provider_receipt_id: string;
+  provider_message_id: string;
+  message_id: string | null;
+  status: DeliveryReceiptStatus;
+  payload_fingerprint: string;
+  correlation_state: "matched" | "unmatched" | "conflict";
+  occurred_at: string | null;
+  safe_error_code: string | null;
+  received_at: string;
+}
+
+export interface DeliveryReceiptConflictRecord {
+  id: string;
+  tenant_id: string;
+  provider_name: string;
+  provider_receipt_id: string;
+  original_fingerprint: string;
+  conflicting_fingerprint: string;
+  received_at: string;
+}
+
+export type ClaimOutboundMessageLeaseResult =
+  | { status: "idle" }
+  | { status: "claimed"; outbox: OutboxEventRecord }
+  | {
+      status: "max_attempts_exhausted";
+      outboxId: string;
+      messageId: string;
+      conversationId: string;
+    };
+
 export interface MessageRecord {
   id: string;
   tenant_id: string;
   conversation_id: string;
   direction: "inbound" | "outbound";
-  provider_message_id: string;
+  /** Nullable for newly created outbound messages before provider acceptance. */
+  provider_message_id: string | null;
   raw_text_encrypted: string;
   language?: SupportedLanguage;
+  provider_name?: string;
+  provider_conversation_id?: string | null;
+  delivery_status?: OutboundDeliveryStatus;
+  dispatch_authorized_at?: string | null;
+  accepted_at?: string | null;
+  delivered_at?: string | null;
+  read_at?: string | null;
+  suppressed_by_control?: boolean;
+  last_error_code?: string | null;
+  version?: number;
   created_at: string;
 }
 
@@ -1139,6 +1231,112 @@ export interface StoreTx {
     eventType: TimelineEventType;
     payload: Record<string, unknown>;
   }): Promise<TimelineEventRecord>;
+  // -------------------------------------------------------------------------
+  // Stage 3D-2: Messaging & reminder persistence contracts (additive only)
+  // -------------------------------------------------------------------------
+  getMessageById(
+    tenantId: string,
+    messageId: string
+  ): Promise<MessageRecord | null>;
+  getMessageByProviderId(
+    tenantId: string,
+    providerName: string,
+    providerMessageId: string
+  ): Promise<MessageRecord | null>;
+  claimOutboundMessageLeaseOnly(params: {
+    tenantId: string;
+    workerId: string;
+    leaseDurationMs: number;
+  }): Promise<ClaimOutboundMessageLeaseResult>;
+  authorizeOutboundAttemptAtomic(params: {
+    tenantId: string;
+    conversationId: string;
+    messageId: string;
+    outboxId: string;
+    attemptId: string;
+    claim: LeaseClaim;
+    payloadHash: string;
+    expectedMessageVersion?: number;
+    providerName?: string;
+    providerSupportsIdempotency?: boolean;
+    idempotencyKey?: string | null;
+    idempotencyRetentionExpiresAt?: string | null;
+  }): Promise<
+    | { authorized: true; attempt: OutboundProviderAttemptRecord; message: MessageRecord }
+    | { authorized: false; reason: string }
+  >;
+  recordOutboundAttemptResult(params: {
+    tenantId: string;
+    attemptId: string;
+    messageId: string;
+    outboxId: string;
+    claim: LeaseClaim;
+    resultCategory: Exclude<OutboundAttemptResultCategory, "started_authorized">;
+    providerName?: string;
+    providerMessageId?: string | null;
+    errorCode?: string | null;
+    responseReceivedAt: string;
+    retryAfterMs?: number;
+  }): Promise<{
+    applied: boolean;
+    attempt: OutboundProviderAttemptRecord;
+    correlatedReceiptIds: string[];
+  }>;
+  listOutboundAttempts(
+    tenantId: string,
+    messageId: string
+  ): Promise<OutboundProviderAttemptRecord[]>;
+  recordDeliveryReceipt(params: {
+    id: string;
+    tenantId: string;
+    providerName: string;
+    providerReceiptId: string;
+    providerMessageId: string;
+    status: DeliveryReceiptStatus;
+    payloadFingerprint: string;
+    occurredAt?: string | null;
+    errorCode?: string | null;
+  }): Promise<{
+    result: "inserted_matched" | "inserted_unmatched" | "duplicate_idempotent" | "conflict";
+    receipt: ProviderDeliveryReceiptRecord;
+  }>;
+  listUnmatchedDeliveryReceipts(
+    tenantId: string,
+    providerName: string
+  ): Promise<ProviderDeliveryReceiptRecord[]>;
+  listDeliveryReceiptConflicts(
+    tenantId: string,
+    providerName?: string
+  ): Promise<DeliveryReceiptConflictRecord[]>;
+  correlateAcceptedOutboundAttempt(params: {
+    tenantId: string;
+    attemptId: string;
+    messageId: string;
+    outboxId: string;
+    providerName?: string;
+  }): Promise<{
+    correlated: boolean;
+    correlatedReceiptIds: string[];
+    message: MessageRecord;
+  }>;
+  cancelEligibleRemindersOnInboundReply(params: {
+    tenantId: string;
+    conversationId: string;
+  }): Promise<{
+    cancelledReminderIds: string[];
+    cancelledOutboxIds: string[];
+    alreadyAuthorizedMessageIds: string[];
+  }>;
+  applyControlWithdrawalToOutbound(params: {
+    tenantId: string;
+    conversationId: string;
+    cause: "STOP" | "HUMAN_TAKEOVER";
+  }): Promise<{
+    cancelledMessageIds: string[];
+    cancelledOutboxIds: string[];
+    cancelledReminderIds: string[];
+    suppressedInFlightMessageIds: string[];
+  }>;
 }
 
 export interface ConversationStore {
