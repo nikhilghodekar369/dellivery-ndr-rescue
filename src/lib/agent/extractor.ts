@@ -439,11 +439,27 @@ export function deterministicExtractJson(
     intentConfidence = 0.95;
     ambiguous = false;
   } else if (
+    /\b(?:idiot|stupid|scam|scammer|fraud|fuck(?:ing)?|shit|bastard|shut\s+up|moron|useless\s+company|harass(?:ing|ment)?)\b|बकवास|धोखा|கெட்\s*லாஸ்ட்/i.test(
+      maskedMessage
+    )
+  ) {
+    intent = "abuse";
+    intentConfidence = 0.93;
+    ambiguous = false;
+  } else if (
     /\b(?:refund|discount|cashback|free\s+delivery|\d+\s*%\s*off)\b/i.test(
       maskedMessage
     )
   ) {
     intent = "refund_or_discount_request";
+    intentConfidence = 0.92;
+    ambiguous = false;
+  } else if (
+    /\b(?:cricket|score|weather|temperature|joke|recipe|movie|news|stock\s+price|football|ipl)\b/i.test(
+      maskedMessage
+    )
+  ) {
+    intent = "off_topic";
     intentConfidence = 0.92;
     ambiguous = false;
   } else if (
@@ -464,7 +480,7 @@ export function deterministicExtractJson(
     intentConfidence = 0.88;
     ambiguous = false;
   } else if (
-    /\b(?:refuse|don'?t\s+want|do\s+not\s+want|return\s+it|send\s+(?:it\s+)?back|rto|nahi\s+chahiye|nahin\s+chahiye)\b/i.test(
+    /\b(?:refuse|don'?t\s+want|do\s+not\s+want|return\s+it|send\s+(?:it\s+)?back|rto|nahi\s+chahiye|nahin\s+chahiye|cancel\s+kar\s*do)\b|नहीं\s*चाहिए|वापस\s*भेज|மறுக்கிறேன்|திருப்பி\s*அனுப்பு/i.test(
       maskedMessage
     )
   ) {

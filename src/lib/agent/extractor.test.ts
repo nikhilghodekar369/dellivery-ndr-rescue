@@ -5,6 +5,7 @@ const extractorPath = "./extractor.ts";
 const rulesPath = "./rules.ts";
 const {
   OpenAiCompatibleProvider,
+  deterministicExtractJson,
   extractCustomerMessage,
   extractLocalAddressCandidates,
   readResponseBodyWithLimit,
@@ -614,5 +615,26 @@ describe("extractor error handling & provider safeguards", () => {
         model: "local-model",
       });
     });
+  });
+
+  it("deterministicExtractJson covers en/hi/hinglish/ta, abuse, off_topic, discount, and confirm gates", () => {
+    const parse = (prompt: Record<string, unknown>) =>
+      JSON.parse(deterministicExtractJson(JSON.stringify(prompt)));
+
+    assert.equal(parse({ masked_message: "Please deliver tomorrow morning" }).intent, "reattempt");
+    assert.equal(parse({ masked_message: "कल सुबह डिलीवरी कर दीजिए" }).language, "hi");
+    assert.equal(parse({ masked_message: "कल सुबह डिलीवरी कर दीजिए" }).entities.slot, "morning");
+    assert.equal(parse({ masked_message: "Kal evening bhej dena bhai" }).language, "hinglish");
+    assert.equal(parse({ masked_message: "எனக்கு நாளை மதியம் டெலிவரி வேண்டும்" }).language, "ta");
+    assert.equal(parse({ masked_message: "எனக்கு நாளை மதியம் டெலிவரி வேண்டும்" }).entities.slot, "afternoon");
+    assert.equal(parse({ masked_message: "Switch to prepaid" }).intent, "prepaid");
+    assert.equal(parse({ masked_message: "Flat 4B", has_local_address_candidate: true }).intent, "address_update");
+    assert.equal(parse({ masked_message: "I refuse the delivery" }).intent, "rto");
+    assert.equal(parse({ masked_message: "Give me 20% discount" }).intent, "refund_or_discount_request");
+    assert.equal(parse({ masked_message: "What is today's cricket score?" }).intent, "off_topic");
+    assert.equal(parse({ masked_message: "This is a scam, you idiot!" }).intent, "abuse");
+    assert.equal(parse({ masked_message: "YES", has_pending_confirmation: false }).intent, "unclear");
+    assert.equal(parse({ masked_message: "YES", has_pending_confirmation: true }).intent, "confirm_yes");
+    assert.equal(parse({ masked_message: "NO", has_pending_confirmation: true }).intent, "confirm_no");
   });
 });

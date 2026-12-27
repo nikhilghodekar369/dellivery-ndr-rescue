@@ -30,7 +30,7 @@ import type {
 } from "./persistence-types";
 
 export const DEFAULT_CAPABILITY_PROFILE_VERSION =
-  "sandbox-audit-2026-12-27-fail-closed-v1";
+  "sandbox-wave1-2026-12-27-fail-closed-v2";
 
 /** GET-only structural boundary: worker cannot call any POST method. */
 export type ReadOnlyTmsClient = Pick<TmsClient, "getShipment">;
@@ -82,17 +82,23 @@ export interface EvaluatedReadBack {
 }
 
 /**
- * Fail-closed evidence evaluator grounded in the live read-only sandbox audit.
+ * Fail-closed evidence evaluator grounded in live read-only + Wave 1 sandbox audits.
  *
- * Current sandbox audit confirms:
- * - No `idempotency_key` / `operation_id` / `request_id` correlation field.
- * - No `source_version` / `event_sequence` freshness field.
- * - No `address.landmark` field on `GET /v1/shipments/{awb}`.
- * - No documented negative-proof semantics.
+ * Wave 1 confirmed field presence on `GET /v1/shipments/{awb}`:
+ * - `status: "REATTEMPT_SCHEDULED"` + `next_attempt: { date, slot }`
+ * - `payment_mode: "PREPAID_PENDING"` + `payment_link`
+ * - `address: { city, pincode, landmark }`
+ * - `opted_out: boolean`
+ * - `timeline: [{ at, event, detail }]`
  *
- * Therefore, this evaluator returns `state_matches_unattributed` when observed
- * display fields happen to match, and `inconclusive` otherwise — never
- * fabricating `verified_applied` or `not_applied`.
+ * HOWEVER, live sandbox responses still omit:
+ * - `idempotency_key` / `operation_id` / `request_id` correlation fields
+ * - `source_version` / `event_sequence` / `updated_at` freshness fields
+ * - documented negative-proof semantics
+ *
+ * Therefore, this evaluator accurately parses observed display fields into
+ * `state_matches_unattributed` when they match expected state, and
+ * `inconclusive` otherwise — NEVER fabricating `verified_applied` or `not_applied`.
  */
 export function evaluateReadBackEvidence(params: {
   action: OperationRecord["action"];
@@ -140,13 +146,27 @@ export function evaluateReadBackEvidence(params: {
   }
 
   if (params.action === "prepaid") {
-    if (typeof body.payment_mode === "string" && body.payment_mode === "prepaid") {
-      return {
-        classification: "state_matches_unattributed",
-        evidenceCodes: ["PAYMENT_MODE_PREPAID_NO_CORRELATION"],
-        sourceUpdatedAt: null,
-        sourceVersion: null,
-      };
+    if (typeof body.payment_mode === "string") {
+      if (body.payment_mode === "prepaid") {
+        return {
+          classification: "state_matches_unattributed",
+          evidenceCodes: ["PAYMENT_MODE_PREPAID_NO_CORRELATION"],
+          sourceUpdatedAt: null,
+          sourceVersion: null,
+        };
+      }
+      if (body.payment_mode === "PREPAID_PENDING") {
+        const codes = ["PAYMENT_MODE_PREPAID_PENDING_NO_CORRELATION"];
+        if (typeof body.payment_link === "string" && body.payment_link.trim()) {
+          codes.push("PAYMENT_LINK_PRESENT");
+        }
+        return {
+          classification: "state_matches_unattributed",
+          evidenceCodes: codes,
+          sourceUpdatedAt: null,
+          sourceVersion: null,
+        };
+      }
     }
     return {
       classification: "inconclusive",
@@ -157,6 +177,24 @@ export function evaluateReadBackEvidence(params: {
   }
 
   if (params.action === "address_update") {
+    const addr =
+      body.address && typeof body.address === "object" && !Array.isArray(body.address)
+        ? (body.address as Record<string, unknown>)
+        : null;
+    if (
+      addr &&
+      typeof addr.pincode === "string" &&
+      /^\d{6}$/.test(addr.pincode) &&
+      typeof addr.landmark === "string" &&
+      addr.landmark.trim().length > 0
+    ) {
+      return {
+        classification: "state_matches_unattributed",
+        evidenceCodes: ["ADDRESS_FIELDS_PRESENT_NO_CORRELATION"],
+        sourceUpdatedAt: null,
+        sourceVersion: null,
+      };
+    }
     return {
       classification: "inconclusive",
       evidenceCodes: ["ADDRESS_LANDMARK_ABSENT_AND_NO_CORRELATION"],
@@ -166,9 +204,42 @@ export function evaluateReadBackEvidence(params: {
   }
 
   if (params.action === "reattempt") {
+    const na =
+      body.next_attempt &&
+      typeof body.next_attempt === "object" &&
+      !Array.isArray(body.next_attempt)
+        ? (body.next_attempt as Record<string, unknown>)
+        : null;
+    if (
+      body.status === "REATTEMPT_SCHEDULED" &&
+      na &&
+      typeof na.date === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(na.date) &&
+      typeof na.slot === "string" &&
+      na.slot.trim().length > 0
+    ) {
+      return {
+        classification: "state_matches_unattributed",
+        evidenceCodes: ["REATTEMPT_SCHEDULED_NO_CORRELATION"],
+        sourceUpdatedAt: null,
+        sourceVersion: null,
+      };
+    }
     return {
       classification: "inconclusive",
       evidenceCodes: ["NEXT_ATTEMPT_SCHEMA_UNCONFIRMED_AND_NO_CORRELATION"],
+      sourceUpdatedAt: null,
+      sourceVersion: null,
+    };
+  }
+
+  if (
+    typeof body.status === "string" &&
+    /^RTO(?:_|$)/i.test(body.status.trim())
+  ) {
+    return {
+      classification: "state_matches_unattributed",
+      evidenceCodes: ["RTO_STATUS_NO_CORRELATION"],
       sourceUpdatedAt: null,
       sourceVersion: null,
     };

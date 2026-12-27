@@ -154,10 +154,57 @@ describe("Stage 3C-3B read-only reconciliation worker", () => {
     const opt = evaluateReadBackEvidence({ action: "opt_out", expectedAwb: "AWB-1", response: sample });
     assert.equal(opt.classification, "state_matches_unattributed");
 
-    for (const action of ["address_update", "reattempt", "rto"] as const) {
+    for (const action of ["address_update", "reattempt"] as const) {
       const ev = evaluateReadBackEvidence({ action, expectedAwb: "AWB-1", response: sample });
       assert.equal(ev.classification, "inconclusive");
     }
+    const rtoSample = evaluateReadBackEvidence({ action: "rto", expectedAwb: "AWB-1", response: sample });
+    assert.equal(rtoSample.classification, "state_matches_unattributed");
+
+    // Live Wave 1 observed schemas parse to `state_matches_unattributed` (NEVER `verified_applied`).
+    const reattLive = evaluateReadBackEvidence({
+      action: "reattempt",
+      expectedAwb: "AWB-1",
+      response: {
+        awb: "AWB-1",
+        status: "REATTEMPT_SCHEDULED",
+        next_attempt: { date: "2026-12-28", slot: "morning" },
+      },
+    });
+    assert.equal(reattLive.classification, "state_matches_unattributed");
+    assert.ok(reattLive.evidenceCodes.includes("REATTEMPT_SCHEDULED_NO_CORRELATION"));
+
+    const prepLive = evaluateReadBackEvidence({
+      action: "prepaid",
+      expectedAwb: "AWB-1",
+      response: {
+        awb: "AWB-1",
+        payment_mode: "PREPAID_PENDING",
+        payment_link: "https://pay.dellivery.example/AWB-1",
+      },
+    });
+    assert.equal(prepLive.classification, "state_matches_unattributed");
+    assert.ok(prepLive.evidenceCodes.includes("PAYMENT_MODE_PREPAID_PENDING_NO_CORRELATION"));
+    assert.ok(prepLive.evidenceCodes.includes("PAYMENT_LINK_PRESENT"));
+
+    const addrLive = evaluateReadBackEvidence({
+      action: "address_update",
+      expectedAwb: "AWB-1",
+      response: {
+        awb: "AWB-1",
+        address: { line1: "Flat 901", landmark: "Sandbox Park", city: "Hyderabad", pincode: "500034" },
+      },
+    });
+    assert.equal(addrLive.classification, "state_matches_unattributed");
+    assert.ok(addrLive.evidenceCodes.includes("ADDRESS_FIELDS_PRESENT_NO_CORRELATION"));
+
+    const rtoLive = evaluateReadBackEvidence({
+      action: "rto",
+      expectedAwb: "AWB-1",
+      response: { awb: "AWB-1", status: "RTO_INITIATED" },
+    });
+    assert.equal(rtoLive.classification, "state_matches_unattributed");
+    assert.ok(rtoLive.evidenceCodes.includes("RTO_STATUS_NO_CORRELATION"));
 
     assert.equal(
       evaluateReadBackEvidence({ action: "prepaid", expectedAwb: "AWB-1", response: null }).classification,
