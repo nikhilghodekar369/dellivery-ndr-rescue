@@ -334,6 +334,7 @@ export interface OutboundProviderAttemptRecord {
   provider_message_id: string | null;
   safe_error_code: string | null;
   response_received_at: string | null;
+  reconciled_at?: string | null;
   provider_name: string;
   provider_supports_idempotency?: boolean;
   idempotency_key?: string | null;
@@ -1275,12 +1276,29 @@ export interface StoreTx {
     providerName?: string;
     providerMessageId?: string | null;
     errorCode?: string | null;
-    responseReceivedAt: string;
+    responseReceivedAt: string | null;
     retryAfterMs?: number;
   }): Promise<{
     applied: boolean;
     attempt: OutboundProviderAttemptRecord;
     correlatedReceiptIds: string[];
+  }>;
+  /**
+   * Stage 3D-3B lease-fenced crash recovery for an unresolved `started_authorized` attempt.
+   * Transitions `started_authorized -> unknown`, sets `reconciled_at` using trusted store clock,
+   * never sets `response_received_at`, and never authorizes another provider send.
+   */
+  markOutboundAttemptUncertainOnRecovery(params: {
+    tenantId: string;
+    attemptId: string;
+    messageId: string;
+    outboxId: string;
+    claim: LeaseClaim;
+    errorCode?: string | null;
+  }): Promise<{
+    transitioned: boolean;
+    alreadyUnknown: boolean;
+    attempt: OutboundProviderAttemptRecord;
   }>;
   listOutboundAttempts(
     tenantId: string,

@@ -2174,6 +2174,18 @@ export class InMemoryConversationStore implements ConversationStore {
             evt.lease_owner = null;
             evt.lease_expires_at = null;
             evt.updated_at = nowStr;
+            const linkedMsg = evt.message_id ? this.messages.get(evt.message_id) : undefined;
+            if (
+              linkedMsg &&
+              linkedMsg.tenant_id === tenantId &&
+              linkedMsg.delivery_status !== "accepted" &&
+              linkedMsg.delivery_status !== "delivered" &&
+              linkedMsg.delivery_status !== "read"
+            ) {
+              linkedMsg.delivery_status = linkedMsg.dispatch_authorized_at ? "unknown" : "failed";
+              linkedMsg.last_error_code = "MAX_ATTEMPTS_EXHAUSTED";
+              linkedMsg.version = (linkedMsg.version ?? 1) + 1;
+            }
             return {
               status: "max_attempts_exhausted",
               outboxId: evt.id,
@@ -2963,6 +2975,18 @@ export class InMemoryConversationStore implements ConversationStore {
             evt.lease_owner = null;
             evt.lease_expires_at = null;
             evt.updated_at = nowStr;
+            const linkedMsg = evt.message_id ? this.messages.get(evt.message_id) : undefined;
+            if (
+              linkedMsg &&
+              linkedMsg.tenant_id === tenantId &&
+              linkedMsg.delivery_status !== "accepted" &&
+              linkedMsg.delivery_status !== "delivered" &&
+              linkedMsg.delivery_status !== "read"
+            ) {
+              linkedMsg.delivery_status = linkedMsg.dispatch_authorized_at ? "unknown" : "failed";
+              linkedMsg.last_error_code = "MAX_ATTEMPTS_EXHAUSTED";
+              linkedMsg.version = (linkedMsg.version ?? 1) + 1;
+            }
             return {
               status: "max_attempts_exhausted",
               outboxId: evt.id,
@@ -3282,6 +3306,66 @@ export class InMemoryConversationStore implements ConversationStore {
           evt.updated_at = ts;
         }
         return { applied: true, attempt: clone(attempt), correlatedReceiptIds };
+      },
+
+      markOutboundAttemptUncertainOnRecovery: async ({
+        tenantId,
+        attemptId,
+        messageId,
+        outboxId,
+        claim,
+        errorCode,
+      }) => {
+        const attempt = this.outboundAttempts.get(attemptId);
+        if (
+          !attempt ||
+          attempt.tenant_id !== tenantId ||
+          attempt.message_id !== messageId ||
+          attempt.outbox_id !== outboxId
+        ) {
+          throw new PersistenceInvariantError("Outbound attempt not found for recovery");
+        }
+        const msg = this.messages.get(messageId);
+        const evt = this.outbox.get(outboxId);
+        if (!msg || !evt || msg.tenant_id !== tenantId || evt.tenant_id !== tenantId) {
+          throw new PersistenceInvariantError("Message or outbox not found for tenant");
+        }
+        // Idempotent if already marked unknown
+        if (attempt.result_category === "unknown") {
+          return { transitioned: false, alreadyUnknown: true, attempt: clone(attempt) };
+        }
+        // Only transition started_authorized -> unknown
+        if (attempt.result_category !== "started_authorized") {
+          return { transitioned: false, alreadyUnknown: false, attempt: clone(attempt) };
+        }
+        const nowMs = this.nowFn().getTime();
+        const ts = new Date(nowMs).toISOString();
+        const leaseValid =
+          evt.status === "in_flight" &&
+          evt.lease_owner === claim.workerId &&
+          evt.lease_token === claim.leaseToken &&
+          evt.lease_expires_at !== null &&
+          Date.parse(evt.lease_expires_at) > nowMs;
+        if (!leaseValid) {
+          return { transitioned: false, alreadyUnknown: false, attempt: clone(attempt) };
+        }
+
+        // Transition started_authorized -> unknown using reconciled_at (NEVER response_received_at)
+        attempt.result_category = "unknown";
+        attempt.reconciled_at = ts;
+        attempt.safe_error_code = errorCode ?? "CRASH_RECOVERY_UNCERTAIN";
+
+        msg.delivery_status = "unknown";
+        msg.last_error_code = errorCode ?? "CRASH_RECOVERY_UNCERTAIN";
+        msg.version = (msg.version ?? 1) + 1;
+
+        evt.status = "unknown";
+        evt.lease_owner = null;
+        evt.lease_expires_at = null;
+        evt.last_error_code = errorCode ?? "CRASH_RECOVERY_UNCERTAIN";
+        evt.updated_at = ts;
+
+        return { transitioned: true, alreadyUnknown: false, attempt: clone(attempt) };
       },
 
       listOutboundAttempts: async (tenantId, messageId) => {
