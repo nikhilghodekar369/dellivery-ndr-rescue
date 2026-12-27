@@ -1218,9 +1218,9 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
         },
         keyring
       );
-    const wrap = (plaintext: unknown) =>
+    const wrap = (plaintext: unknown, canonicalEventId = "ce-1") =>
       JSON.stringify({
-        canonicalEventId: "ce-1",
+        canonicalEventId,
         providerMessageId: "pm-1",
         providerConversationId: "pc-1",
         plaintext,
@@ -1228,30 +1228,47 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
 
     const events: Record<
       string,
-      { id: string; conversation_id: string; event_type: string; event_payload_encrypted: string }
+      {
+        id: string;
+        conversation_id: string;
+        event_type: string;
+        canonical_event_id: string;
+        event_payload_encrypted: string;
+      }
     > = {
       "ev-ok": {
         id: "ev-ok",
         conversation_id: "c-ref",
         event_type: "customer_message",
+        canonical_event_id: "ce-1",
         event_payload_encrypted: encEnv("ev-ok", wrap("I refuse delivery.")),
+      },
+      "ev-bad-ce": {
+        id: "ev-bad-ce",
+        conversation_id: "c-ref",
+        event_type: "customer_message",
+        canonical_event_id: "ce-expected",
+        event_payload_encrypted: encEnv("ev-bad-ce", wrap("I refuse delivery.", "ce-other")),
       },
       "ev-wrong-aad": {
         id: "ev-wrong-aad",
         conversation_id: "c-ref",
         event_type: "customer_message",
+        canonical_event_id: "ce-1",
         event_payload_encrypted: encEnv("ev-other-id", wrap("I refuse delivery.")),
       },
       "ev-bad-json": {
         id: "ev-bad-json",
         conversation_id: "c-ref",
         event_type: "customer_message",
+        canonical_event_id: "ce-1",
         event_payload_encrypted: encEnv("ev-bad-json", "not-json{{"),
       },
       "ev-no-plaintext": {
         id: "ev-no-plaintext",
         conversation_id: "c-ref",
         event_type: "customer_message",
+        canonical_event_id: "ce-1",
         event_payload_encrypted: encEnv(
           "ev-no-plaintext",
           JSON.stringify({ canonicalEventId: "ce-1" })
@@ -1261,24 +1278,28 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
         id: "ev-nonstring",
         conversation_id: "c-ref",
         event_type: "customer_message",
+        canonical_event_id: "ce-1",
         event_payload_encrypted: encEnv("ev-nonstring", wrap(12345)),
       },
       "ev-amb": {
         id: "ev-amb",
         conversation_id: "c-ref",
         event_type: "customer_message",
+        canonical_event_id: "ce-1",
         event_payload_encrypted: encEnv("ev-amb", wrap("I do not refuse delivery.")),
       },
       "ev-unrel": {
         id: "ev-unrel",
         conversation_id: "c-ref",
         event_type: "customer_message",
+        canonical_event_id: "ce-1",
         event_payload_encrypted: encEnv("ev-unrel", wrap("Please deliver tomorrow.")),
       },
       "ev-receipt": {
         id: "ev-receipt",
         conversation_id: "c-ref",
         event_type: "delivery_receipt",
+        canonical_event_id: "ce-1",
         event_payload_encrypted: encEnv("ev-receipt", wrap("I refuse delivery.")),
       },
     };
@@ -1330,6 +1351,7 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
     });
     await store.withTransaction(async (tx) => {
       for (const badId of [
+        "ev-bad-ce",
         "ev-wrong-aad",
         "ev-bad-json",
         "ev-no-plaintext",

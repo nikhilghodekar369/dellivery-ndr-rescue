@@ -1992,7 +1992,16 @@ export class PostgresConversationStore implements ConversationStore {
             "Decrypted source inbox event payload must be a JSON object with a string plaintext field"
           );
         }
-        const actualMessageText = (parsedEnvelope as { plaintext: string }).plaintext;
+        const envObj = parsedEnvelope as {
+          canonicalEventId?: unknown;
+          plaintext: string;
+        };
+        if (envObj.canonicalEventId !== src.canonical_event_id) {
+          throw new PersistenceInvariantError(
+            "Decrypted source inbox event envelope canonicalEventId does not match persisted event"
+          );
+        }
+        const actualMessageText = envObj.plaintext;
         const evaluation = evaluateExplicitRefusal(actualMessageText);
         if (!evaluation.explicitRefusal) {
           throw new PersistenceInvariantError(

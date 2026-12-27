@@ -425,7 +425,7 @@ export interface PersistInboundWebhookDeps {
   store: ConversationStore;
   encryptPayload: (
     plaintext: string,
-    context?: EncryptPayloadContext
+    context: EncryptPayloadContext
   ) => Promise<string> | string;
   /** Pre-encrypted canonical empty `{}` payload for explicit STOP opt_out operations. */
   optOutEmptyPayloadEncrypted: string;
