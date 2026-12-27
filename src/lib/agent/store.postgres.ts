@@ -43,15 +43,23 @@ import {
 const RETRYABLE_SQLSTATES = new Set(["40001", "40P01"]);
 const MAX_TX_RETRIES = 3;
 
+export interface DecryptInboxPayloadInput {
+  tenantId: string;
+  table: "inbox_events";
+  column: "event_payload_encrypted";
+  recordId: string;
+  ciphertext: string;
+}
+
 export interface PostgresStoreOptions {
   maxTxRetries?: number;
   retryDelayMs?: (attempt: number) => number;
   /**
-   * Trusted decryption boundary used by `recordRefusalEvidence()` to inspect
-   * persisted inbound message text without trusting caller-supplied flags.
+   * Trusted AEAD decryption boundary used by `recordRefusalEvidence()` to inspect
+   * persisted inbound message text with exact tenant/table/column/recordId AAD.
    * When omitted, `recordRefusalEvidence()` fails closed.
    */
-  decryptPayload?: (ciphertext: string) => string;
+  decryptPayload?: (input: DecryptInboxPayloadInput) => string;
 }
 
 interface ProviderAccountBindingRow extends QueryResultRow {
@@ -454,7 +462,7 @@ export class PostgresConversationStore implements ConversationStore {
   private readonly pool: Pool;
   private readonly maxTxRetries: number;
   private readonly retryDelayMs: (attempt: number) => number;
-  private readonly decryptPayload: ((ciphertext: string) => string) | undefined;
+  private readonly decryptPayload: ((input: DecryptInboxPayloadInput) => string) | undefined;
 
   constructor(pool: Pool, options?: PostgresStoreOptions) {
     this.pool = pool;
@@ -1949,14 +1957,41 @@ export class PostgresConversationStore implements ConversationStore {
             "decryptPayload boundary is not configured; cannot verify refusal evidence"
           );
         }
-        let actualMessageText: string;
+        let decryptedPayload: string;
         try {
-          actualMessageText = this.decryptPayload(src.event_payload_encrypted);
+          decryptedPayload = this.decryptPayload({
+            tenantId: rec.tenant_id,
+            table: "inbox_events",
+            column: "event_payload_encrypted",
+            recordId: src.id,
+            ciphertext: src.event_payload_encrypted,
+          });
         } catch {
           throw new PersistenceInvariantError(
             "Failed to decrypt source inbox event payload for refusal evidence validation"
           );
         }
+        // Unwrap the persisted inbound event JSON envelope strictly (fail closed on malformed JSON
+        // or missing/non-string `plaintext`).
+        let parsedEnvelope: unknown;
+        try {
+          parsedEnvelope = JSON.parse(decryptedPayload);
+        } catch {
+          throw new PersistenceInvariantError(
+            "Decrypted source inbox event payload is not valid JSON"
+          );
+        }
+        if (
+          !parsedEnvelope ||
+          typeof parsedEnvelope !== "object" ||
+          Array.isArray(parsedEnvelope) ||
+          typeof (parsedEnvelope as { plaintext?: unknown }).plaintext !== "string"
+        ) {
+          throw new PersistenceInvariantError(
+            "Decrypted source inbox event payload must be a JSON object with a string plaintext field"
+          );
+        }
+        const actualMessageText = (parsedEnvelope as { plaintext: string }).plaintext;
         const evaluation = evaluateExplicitRefusal(actualMessageText);
         if (!evaluation.explicitRefusal) {
           throw new PersistenceInvariantError(
@@ -2134,6 +2169,34 @@ export class PostgresConversationStore implements ConversationStore {
       },
 
       createOperation: async (op) => {
+        // Rev 4 lock slot 2: conversation
+        const convRes = await client.query<{ id: string }>(
+          `SELECT id FROM conversations WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [op.tenant_id, op.conversation_id]
+        );
+        if (!convRes.rows[0]) {
+          throw new PersistenceInvariantError("Conversation not found for tenant");
+        }
+        // Serialize shipment-level opt_out uniqueness and idempotency_key contention
+        // strictly between slot 2 (conversation) and slot 3 (operation).
+        if (op.action === "opt_out") {
+          await client.query(
+            `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+            [`opt_out:${op.tenant_id}:${op.shipment_id}`]
+          );
+        }
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+          [`op_idem:${op.tenant_id}:${op.idempotency_key}`]
+        );
+        // Rev 4 lock slot 3: pre-lock existing operations for conversation
+        await client.query(
+          `SELECT id FROM operations
+           WHERE tenant_id = $1 AND conversation_id = $2
+           ORDER BY id
+           FOR UPDATE`,
+          [op.tenant_id, op.conversation_id]
+        );
         try {
           const res = await client.query<Record<string, unknown>>(
             `INSERT INTO operations (

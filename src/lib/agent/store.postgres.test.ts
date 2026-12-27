@@ -31,6 +31,7 @@ import type { Pool } from "pg";
 
 const { PostgresConversationStore } = await import("./store.postgres");
 const { PersistenceInvariantError } = await import("./persistence-types");
+const { encryptAead, decryptAead } = await import("../crypto/aead");
 
 function makeMockPool(
   handler: (sql: string, params: unknown[] | undefined, callIdx: number) => { rows: unknown[] }
@@ -1200,32 +1201,85 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
     );
   });
 
-  it("enforces recordRefusalEvidence trust boundary (decrypt + evaluateExplicitRefusal)", async () => {
+  it("enforces recordRefusalEvidence trust boundary with real AEAD AAD and JSON envelope", async () => {
     const now = new Date("2026-12-27T10:00:00.000Z");
-    const events: Record<string, { id: string; conversation_id: string; event_type: string; event_payload_encrypted: string }> = {
+    const keyring = {
+      activeKeyId: "k1",
+      keys: new Map([["k1", Buffer.alloc(32, 0x42)]]),
+    };
+    const encEnv = (recordId: string, payload: string, tenantId = "t-1") =>
+      encryptAead(
+        payload,
+        {
+          tenantId,
+          table: "inbox_events",
+          column: "event_payload_encrypted",
+          recordId,
+        },
+        keyring
+      );
+    const wrap = (plaintext: unknown) =>
+      JSON.stringify({
+        canonicalEventId: "ce-1",
+        providerMessageId: "pm-1",
+        providerConversationId: "pc-1",
+        plaintext,
+      });
+
+    const events: Record<
+      string,
+      { id: string; conversation_id: string; event_type: string; event_payload_encrypted: string }
+    > = {
       "ev-ok": {
         id: "ev-ok",
         conversation_id: "c-ref",
         event_type: "customer_message",
-        event_payload_encrypted: "enc:I refuse delivery.",
+        event_payload_encrypted: encEnv("ev-ok", wrap("I refuse delivery.")),
+      },
+      "ev-wrong-aad": {
+        id: "ev-wrong-aad",
+        conversation_id: "c-ref",
+        event_type: "customer_message",
+        event_payload_encrypted: encEnv("ev-other-id", wrap("I refuse delivery.")),
+      },
+      "ev-bad-json": {
+        id: "ev-bad-json",
+        conversation_id: "c-ref",
+        event_type: "customer_message",
+        event_payload_encrypted: encEnv("ev-bad-json", "not-json{{"),
+      },
+      "ev-no-plaintext": {
+        id: "ev-no-plaintext",
+        conversation_id: "c-ref",
+        event_type: "customer_message",
+        event_payload_encrypted: encEnv(
+          "ev-no-plaintext",
+          JSON.stringify({ canonicalEventId: "ce-1" })
+        ),
+      },
+      "ev-nonstring": {
+        id: "ev-nonstring",
+        conversation_id: "c-ref",
+        event_type: "customer_message",
+        event_payload_encrypted: encEnv("ev-nonstring", wrap(12345)),
       },
       "ev-amb": {
         id: "ev-amb",
         conversation_id: "c-ref",
         event_type: "customer_message",
-        event_payload_encrypted: "enc:I do not refuse delivery.",
+        event_payload_encrypted: encEnv("ev-amb", wrap("I do not refuse delivery.")),
       },
       "ev-unrel": {
         id: "ev-unrel",
         conversation_id: "c-ref",
         event_type: "customer_message",
-        event_payload_encrypted: "enc:Please deliver tomorrow.",
+        event_payload_encrypted: encEnv("ev-unrel", wrap("Please deliver tomorrow.")),
       },
       "ev-receipt": {
         id: "ev-receipt",
         conversation_id: "c-ref",
         event_type: "delivery_receipt",
-        event_payload_encrypted: "enc:I refuse delivery.",
+        event_payload_encrypted: encEnv("ev-receipt", wrap("I refuse delivery.")),
       },
     };
     const mock = makeMockPool((sql, params) => {
@@ -1271,13 +1325,20 @@ describe("Stage 4B-B1 PostgresConversationStore (mocked pool)", () => {
 
     const store = new PostgresConversationStore(mock.pool, {
       retryDelayMs: () => 0,
-      decryptPayload: (ct) => {
-        if (!ct.startsWith("enc:")) throw new Error("bad ciphertext");
-        return ct.slice(4);
-      },
+      decryptPayload: ({ tenantId, table, column, recordId, ciphertext }) =>
+        decryptAead(ciphertext, { tenantId, table, column, recordId }, keyring),
     });
     await store.withTransaction(async (tx) => {
-      for (const badId of ["ev-amb", "ev-unrel", "ev-receipt", "ev-missing"]) {
+      for (const badId of [
+        "ev-wrong-aad",
+        "ev-bad-json",
+        "ev-no-plaintext",
+        "ev-nonstring",
+        "ev-amb",
+        "ev-unrel",
+        "ev-receipt",
+        "ev-missing",
+      ]) {
         await assert.rejects(
           () =>
             tx.recordRefusalEvidence({
