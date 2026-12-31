@@ -109,7 +109,11 @@ function extractPageRows(resp: unknown): {
 }
 
 export class PostgresNdrPollRunStore implements NdrPollRunStore {
-  constructor(private readonly pool: Pool) {}
+  private readonly pool: Pool;
+
+  constructor(pool: Pool) {
+    this.pool = pool;
+  }
 
   async acquireOrResumeRun(params: {
     tenantId: string;
