@@ -27,6 +27,7 @@ import nodeModule from "node:module";
 });
 
 const { InMemoryConversationStore } = await import("./store.memory");
+const { InMemoryBrandConfigStore } = await import("./brand-config");
 const {
   CANONICAL_SCHEMA_VERSION,
   canonicalizeJson,
@@ -125,6 +126,7 @@ async function seedDispatchedOperation(
   await runSingleTmsExecutionStep(
     {
       store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
       tmsClient: {
         postPaymentMode: async () => ({ ok: true }),
       } as never,

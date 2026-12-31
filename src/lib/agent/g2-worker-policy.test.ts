@@ -354,4 +354,31 @@ describe("G2 TX2 brand policy defense-in-depth in tms-execution-worker", () => {
     assert.equal(res.outcome, "dispatched_awaiting_verification");
     assert.equal(fake.calls.length, 1);
   });
+
+  it("fails closed with brand_policy_unavailable when brandConfigStore is omitted on non-opt_out action", async () => {
+    const store = new InMemoryConversationStore({ now: () => NOW });
+    const op = await seedPreparedOperation({
+      store,
+      tenantId: "t1",
+      brandId: "brand-a",
+      suffix: "missing-store",
+      action: "reattempt",
+    });
+
+    const fake = makeTmsClient();
+    const res = await runSingleTmsExecutionStep(
+      {
+        store,
+        tmsClient: fake.client,
+        decryptPayload: (s) => s.replace(/^enc::/, ""),
+        workerId: "w1",
+        leaseDurationMs: 10_000,
+        now: () => NOW,
+      },
+      { tenantId: "t1", targetOperationId: op.operation.id }
+    );
+    assert.equal(res.outcome, "pre_dispatch_blocked");
+    assert.equal(res.errorCode, "brand_policy_unavailable");
+    assert.equal(fake.calls.length, 0);
+  });
 });

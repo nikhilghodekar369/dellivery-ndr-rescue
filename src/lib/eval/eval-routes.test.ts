@@ -182,7 +182,7 @@ function makeServices(opts: {
     },
     tmsWorkerClient,
     store: opts.store,
-    ...(opts.brandConfigStore ? { brandConfigStore: opts.brandConfigStore } : {}),
+    brandConfigStore: opts.brandConfigStore ?? new InMemoryBrandConfigStore(),
     workerId: "eval-worker-1",
     llmConfig: opts.llmConfig ?? {
       apiKey: "test-llm-key",

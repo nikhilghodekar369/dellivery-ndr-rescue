@@ -569,24 +569,25 @@ export async function runSingleTmsExecutionStep(
         return blockPreDispatch("authorization_invalid", "blocked");
       }
       const action = op.action as ConfirmableActionType;
-      if (deps.brandConfigStore) {
-        let brandConfig;
-        if (typeof tx.getBrandConfigLocked === "function") {
-          brandConfig = await tx.getBrandConfigLocked(
-            authTenantId,
-            conv.brand_id
-          );
-        } else if (deps.brandConfigStore instanceof InMemoryBrandConfigStore) {
-          brandConfig = await deps.brandConfigStore.getBrandConfig(
-            authTenantId,
-            conv.brand_id
-          );
-        } else {
-          return blockPreDispatch("brand_policy_lock_unavailable", "blocked");
-        }
-        if (!isActionAllowedForBrand(brandConfig, action)) {
-          return blockPreDispatch("brand_action_not_allowed", "blocked");
-        }
+      if (!deps.brandConfigStore) {
+        return blockPreDispatch("brand_policy_unavailable", "blocked");
+      }
+      let brandConfig;
+      if (typeof tx.getBrandConfigLocked === "function") {
+        brandConfig = await tx.getBrandConfigLocked(
+          authTenantId,
+          conv.brand_id
+        );
+      } else if (deps.brandConfigStore instanceof InMemoryBrandConfigStore) {
+        brandConfig = await deps.brandConfigStore.getBrandConfig(
+          authTenantId,
+          conv.brand_id
+        );
+      } else {
+        return blockPreDispatch("brand_policy_lock_unavailable", "blocked");
+      }
+      if (!isActionAllowedForBrand(brandConfig, action)) {
+        return blockPreDispatch("brand_action_not_allowed", "blocked");
       }
       if (!auth.confirmation_id || auth.confirmation_generation === null) {
         return blockPreDispatch("authorization_invalid", "blocked");

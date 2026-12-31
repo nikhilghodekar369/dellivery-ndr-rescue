@@ -27,6 +27,7 @@ import nodeModule from "node:module";
 });
 
 const { InMemoryConversationStore } = await import("./store.memory");
+const { InMemoryBrandConfigStore } = await import("./brand-config");
 const {
   CANONICAL_SCHEMA_VERSION,
   buildNormalizedEntitiesForAction,
@@ -170,6 +171,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const res = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w1",
@@ -222,6 +224,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const optRes = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w1",
@@ -244,6 +247,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const res = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: () => {
           throw new Error("KMS unavailable");
@@ -268,6 +272,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const res2 = await runSingleTmsExecutionStep(
       {
         store: store2,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: () => '{"mode":"cod"}',
         workerId: "w1",
@@ -298,6 +303,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const res429 = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake429.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w1",
@@ -328,6 +334,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const resTo = await runSingleTmsExecutionStep(
       {
         store: storeT,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fakeTo.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w1",
@@ -369,6 +376,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const resStale = await runSingleTmsExecutionStep(
       {
         store: storeStale,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fakeStale.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w1",
@@ -499,6 +507,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const res = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s,
         workerId: "w1",
@@ -551,6 +560,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const res = await runSingleTmsExecutionStep(
       {
         store: instrumentedStore,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w-order",
@@ -605,6 +615,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
         runSingleTmsExecutionStep(
           {
             store: faultStore,
+        brandConfigStore: new InMemoryBrandConfigStore(),
             tmsClient: fake429.client,
             decryptPayload: (s) => s.replace(/^enc::/, ""),
             workerId: "w-rb",
@@ -639,6 +650,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const staleRes = await runSingleTmsExecutionStep(
       {
         store: staleStore,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fakeStale429.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w-s429",
@@ -736,6 +748,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const res = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w-clk",
@@ -773,6 +786,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const step = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w-ht-before",
@@ -817,6 +831,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const step1 = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w-ht-inflight",
@@ -833,6 +848,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const step2 = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w-ht-inflight-2",
@@ -861,6 +877,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const step1 = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w-ht-acc",
@@ -943,6 +960,7 @@ describe("Stage 3C-3A TMS execution worker", () => {
     const step = await runSingleTmsExecutionStep(
       {
         store,
+        brandConfigStore: new InMemoryBrandConfigStore(),
         tmsClient: fake.client,
         decryptPayload: (s) => s.replace(/^enc::/, ""),
         workerId: "w-ht-no-dup",
