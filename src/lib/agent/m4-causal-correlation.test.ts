@@ -200,4 +200,33 @@ describe("M4 Option A: forward-compatible causal correlation profile (offline on
     assert.notEqual(res.classification, "verified_applied");
     assert.equal(res.classification, "state_matches_unattributed");
   });
+
+  it("12. rejects future timestamps beyond allowedClockSkewMs and accepts within tolerance", () => {
+    const tooFuture = evaluateCausalReadBackEvidence({
+      ...BASE,
+      observedAt: "2026-12-28T06:00:10.000Z",
+      allowedClockSkewMs: 5 * 60 * 1000,
+      response: {
+        awb: "AWB-100",
+        operation_id: "op-100",
+        source_version: 2,
+        source_updated_at: "2026-12-28T06:10:00.000Z",
+      },
+    });
+    assert.equal(tooFuture.classification, "inconclusive");
+    assert.ok(tooFuture.evidenceCodes.includes("FUTURE_TIMESTAMP_EXCEEDS_SKEW"));
+
+    const withinSkew = evaluateCausalReadBackEvidence({
+      ...BASE,
+      observedAt: "2026-12-28T06:00:10.000Z",
+      allowedClockSkewMs: 5 * 60 * 1000,
+      response: {
+        awb: "AWB-100",
+        operation_id: "op-100",
+        source_version: 2,
+        source_updated_at: "2026-12-28T06:02:00.000Z",
+      },
+    });
+    assert.equal(withinSkew.classification, "verified_applied");
+  });
 });

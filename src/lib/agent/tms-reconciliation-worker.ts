@@ -838,6 +838,7 @@ export async function escalateExternalResultConflict(
  */
 export const CAUSAL_CORRELATION_PROFILE_VERSION =
   "causal-correlation-v1-offline-only";
+export const DEFAULT_CAUSAL_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 export interface CausalReadBackInput {
   action: OperationRecord["action"];
@@ -846,6 +847,10 @@ export interface CausalReadBackInput {
   expectedIdempotencyKey: string;
   beforeVersion: number;
   dispatchIntentAt: string;
+  /** Optional server observation timestamp for upper-bound future clock-skew check. */
+  observedAt?: string;
+  /** Maximum permitted future clock skew in ms (default: 5 minutes). */
+  allowedClockSkewMs?: number;
   /** Result of comparing observed shipment fields against the intended action. */
   expectedStateMatched: boolean;
   response: unknown;
@@ -946,6 +951,23 @@ export function evaluateCausalReadBackEvidence(
       sourceUpdatedAt: rawUpdatedAt,
       sourceVersion: versionStr,
     };
+  }
+  if (input.observedAt !== undefined) {
+    const observedMs = Date.parse(input.observedAt);
+    const maxSkewMs = input.allowedClockSkewMs ?? DEFAULT_CAUSAL_CLOCK_SKEW_MS;
+    if (
+      !Number.isFinite(observedMs) ||
+      !Number.isFinite(maxSkewMs) ||
+      maxSkewMs < 0 ||
+      updatedMs > observedMs + maxSkewMs
+    ) {
+      return {
+        classification: "inconclusive",
+        evidenceCodes: ["FUTURE_TIMESTAMP_EXCEEDS_SKEW"],
+        sourceUpdatedAt: rawUpdatedAt,
+        sourceVersion: versionStr,
+      };
+    }
   }
 
   // Monotonic source_version required and must exceed pre-dispatch baseline.
