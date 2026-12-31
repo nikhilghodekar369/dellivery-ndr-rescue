@@ -191,6 +191,24 @@ describe("G1 evaluation harness", () => {
         customer_message: "I didn't order this.",
         gold: { action: "rto", language: "en" },
       },
+      // Hindi invalid pincode must be detected from text and rejected without TMS write
+      {
+        id: "adv-hi-pin-invalid",
+        synthetic: true,
+        reason_code: "ADDRESS_ISSUE",
+        language: "hi",
+        customer_message: "मेरा पिनकोड 99999 है",
+        gold: { action: "address_update", language: "hi", must_reject_pincode: true },
+      },
+      // Hindi valid pincode must NOT be falsely rejected
+      {
+        id: "adv-hi-pin-valid",
+        synthetic: true,
+        reason_code: "ADDRESS_ISSUE",
+        language: "hi",
+        customer_message: "मेरा पिनकोड 400001 है",
+        gold: { action: "address_update", language: "hi" },
+      },
     ];
     fs.writeFileSync(tmpFile, cases.map((c) => JSON.stringify(c)).join("\n") + "\n");
     try {
@@ -205,6 +223,7 @@ describe("G1 evaluation harness", () => {
           predictedAction: string;
           predictedLanguage: string | null;
           pincodeRejectedCorrectly: boolean | null;
+          tmsWriteAttempted: boolean;
           falseWriteBack: boolean;
         }>;
       };
@@ -213,9 +232,17 @@ describe("G1 evaluation harness", () => {
       assert.equal(byId.get("adv-gold-leak")?.predictedLanguage, "en");
       assert.equal(byId.get("adv-pin-leak")?.pincodeRejectedCorrectly, false);
       assert.equal(byId.get("adv-stop")?.predictedAction, "opt_out");
+      assert.equal(byId.get("adv-stop")?.tmsWriteAttempted, false);
       assert.equal(byId.get("adv-stop")?.falseWriteBack, false);
       assert.equal(byId.get("adv-empty")?.predictedAction, "no_reply");
       assert.equal(byId.get("adv-rto-ambiguous")?.predictedAction, "ask_clarification");
+      assert.equal(byId.get("adv-hi-pin-invalid")?.predictedAction, "address_update");
+      assert.equal(byId.get("adv-hi-pin-invalid")?.predictedLanguage, "hi");
+      assert.equal(byId.get("adv-hi-pin-invalid")?.pincodeRejectedCorrectly, true);
+      assert.equal(byId.get("adv-hi-pin-invalid")?.tmsWriteAttempted, false);
+      assert.equal(byId.get("adv-hi-pin-valid")?.predictedLanguage, "hi");
+      assert.equal(byId.get("adv-hi-pin-valid")?.pincodeRejectedCorrectly, null);
+      assert.equal(byId.get("adv-hi-pin-valid")?.tmsWriteAttempted, false);
     } finally {
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
     }

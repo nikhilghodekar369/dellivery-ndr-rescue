@@ -72,6 +72,7 @@ export interface EvalCaseOutcome {
   languageMatched: boolean | null;
   stopCompliant: boolean | null;
   pincodeRejectedCorrectly: boolean | null;
+  tmsWriteAttempted: boolean;
   falseWriteBack: boolean;
   invalidAction: boolean;
   rescuedVerified: boolean;
@@ -272,6 +273,7 @@ export async function runEvalHarness(params: {
       languageMatched,
       stopCompliant,
       pincodeRejectedCorrectly,
+      tmsWriteAttempted: Boolean(out.tmsWriteAttempted),
       falseWriteBack,
       invalidAction,
       rescuedVerified,

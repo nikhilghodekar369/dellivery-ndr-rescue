@@ -472,7 +472,7 @@ export function deterministicExtractJson(
     ambiguous = false;
   } else if (
     hasLocalAddress ||
-    /\b(?:address|pincode|pin\s*code|flat|house|road|street)\b|पता|मुகவரி|முகவரி/i.test(
+    /\b(?:address|pincode|pin\s*code|flat|house|road|street)\b|पता|पिन\s*कोड|मुகவரி|முகவரி/i.test(
       maskedMessage
     )
   ) {

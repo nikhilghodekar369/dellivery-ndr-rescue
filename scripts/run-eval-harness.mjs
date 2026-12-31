@@ -155,7 +155,7 @@ const summary = await runEvalHarness({
 
     // Independent pincode format validation from extracted customer text ONLY
     // (never reads row.pincode, row.must_reject_pincode, or row.gold.*).
-    if (actionType === "address_update") {
+    if (extracted.intent === "address_update") {
       const localPin =
         extractLocalAddressCandidates(customerText).pincode ??
         (/\b(\d{4,5}|\d{7,8})\b/.exec(customerText)?.[1] ?? null);
