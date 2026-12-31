@@ -44,6 +44,10 @@ import {
   validateSlot,
 } from "./rules";
 import type { DeliverySlot } from "./types";
+import {
+  isActionAllowedForBrand,
+  type BrandConfigStore,
+} from "./brand-config";
 
 export interface TmsExecutionDeps {
   store: ConversationStore;
@@ -63,6 +67,8 @@ export interface TmsExecutionDeps {
     http429?: boolean;
     http401Or403?: boolean;
   };
+  /** Optional tenant+brand policy store re-checked inside TX2 immediately before dispatch. */
+  brandConfigStore?: BrandConfigStore;
   idGen?: () => string;
 }
 
@@ -562,6 +568,15 @@ export async function runSingleTmsExecutionStep(
         return blockPreDispatch("authorization_invalid", "blocked");
       }
       const action = op.action as ConfirmableActionType;
+      if (deps.brandConfigStore) {
+        const brandConfig = await deps.brandConfigStore.getBrandConfig(
+          authTenantId,
+          conv.brand_id
+        );
+        if (!isActionAllowedForBrand(brandConfig, action)) {
+          return blockPreDispatch("brand_action_not_allowed", "blocked");
+        }
+      }
       if (!auth.confirmation_id || auth.confirmation_generation === null) {
         return blockPreDispatch("authorization_invalid", "blocked");
       }

@@ -884,6 +884,7 @@ export async function handleEvalConversationMessage(
           {
             store: services.store,
             tmsClient: services.tmsWorkerClient,
+            brandConfigStore: services.brandConfigStore,
             workerId: services.workerId,
             leaseDurationMs: 30_000,
             now: services.now,
@@ -1049,6 +1050,7 @@ export async function handleEvalConversationMessage(
               {
                 store: services.store,
                 tmsClient: services.tmsWorkerClient,
+                brandConfigStore: services.brandConfigStore,
                 workerId: services.workerId,
                 leaseDurationMs: 30_000,
                 now: services.now,
