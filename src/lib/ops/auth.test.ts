@@ -113,4 +113,53 @@ describe("M5 fail-closed cookie-only operator authentication", () => {
     clearLoginFailures(key);
     assert.equal(isLoginThrottled(key, now + 6), false);
   });
+
+  it("enforces explicit APP_PUBLIC_ORIGIN when configured (matching, mismatched, malformed)", () => {
+    const prev = process.env.APP_PUBLIC_ORIGIN;
+    try {
+      process.env.APP_PUBLIC_ORIGIN = "https://ops.example.com";
+      // Matching configured origin passes even if x-forwarded-host differs
+      assert.equal(
+        validateSameOrigin(
+          new Request("http://internal:3000/api/ops/session", {
+            method: "POST",
+            headers: {
+              origin: "https://ops.example.com",
+              "x-forwarded-host": "spoofed.example.com",
+              "x-forwarded-proto": "https",
+            },
+          })
+        ),
+        true
+      );
+      // Mismatched origin rejected even if it matches spoofed x-forwarded-host
+      assert.equal(
+        validateSameOrigin(
+          new Request("http://internal:3000/api/ops/session", {
+            method: "POST",
+            headers: {
+              origin: "https://spoofed.example.com",
+              "x-forwarded-host": "spoofed.example.com",
+              "x-forwarded-proto": "https",
+            },
+          })
+        ),
+        false
+      );
+      // Malformed configured origin fails closed
+      process.env.APP_PUBLIC_ORIGIN = "not-a-valid-url";
+      assert.equal(
+        validateSameOrigin(
+          new Request("http://localhost:3000/api/ops/session", {
+            method: "POST",
+            headers: { origin: "http://localhost:3000" },
+          })
+        ),
+        false
+      );
+    } finally {
+      if (prev === undefined) delete process.env.APP_PUBLIC_ORIGIN;
+      else process.env.APP_PUBLIC_ORIGIN = prev;
+    }
+  });
 });

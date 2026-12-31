@@ -33,6 +33,23 @@ export interface SafeErrorLogEntry {
 
 const PG_CODE_RE = /^[0-9A-Z]{5}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const ALLOWED_ERROR_NAMES = new Set<string>([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "ReferenceError",
+  "URIError",
+  "AbortError",
+  "TimeoutError",
+  "TmsApiError",
+  "ExtractorError",
+  "PersistenceInvariantError",
+  "PayloadIntegrityConflictError",
+  "ConversationRoutingConflictError",
+  "ConcurrencyConflictError",
+  "UnknownError",
+]);
 
 function sanitizeId(value: string | undefined): string | undefined {
   if (!value || !SAFE_ID_RE.test(value)) return undefined;
@@ -119,7 +136,7 @@ export function logSafeError(params: {
   operationId?: string;
 }): SafeErrorLogEntry {
   const errorName =
-    params.err instanceof Error && SAFE_ID_RE.test(params.err.name)
+    params.err instanceof Error && ALLOWED_ERROR_NAMES.has(params.err.name)
       ? params.err.name
       : "UnknownError";
   const entry: SafeErrorLogEntry = {
