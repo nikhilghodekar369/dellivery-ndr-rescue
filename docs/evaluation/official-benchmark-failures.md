@@ -1,0 +1,36 @@
+# G1 — Official 300-Conversation Failure Diagnosis
+
+All **`111`** action misses (`300 - 189`) and **`36`** language misses (`264 - 228`) on the official `sample_conversations.jsonl` deterministic run are classified below. **No production logic was modified in this sprint.**
+
+## 1. Action Failure Groups (111 / 300 — All Failed Closed to `ask_clarification`)
+
+| # | Gold → Predicted (`extractedIntent`) | Count | Languages | Example | Responsible Layer | Product Defect vs Harness/Design | Smallest Safe Fix |
+| ---: | --- | ---: | --- | --- | --- | --- | --- |
+| 1 | `address_update → ask_clarification` (`intent=address_update`) | **`44`** | `en: 19`, `hinglish: 16`, `ta: 5`, `hi: 4` | `CONV001`: *"Flat 302, Shanti Apartments, Sector 21, near SBI ATM, pincode 560038"* | **Entity extraction (`extractLocalAddressCandidates`) / Harness design** | **Design & local-extraction gap:** `deterministicExtractJson` correctly classified all `44` as `intent=address_update`, but `mapIntentToProposedAction()` requires `city` to emit `proposedAction.type = "address_update"`. The customer text omits `city` (it lives on the shipment/conversation record, not the customer turn), so `missingFields` contains `"city"` and falls back to `ask_clarification`. | Either pass existing shipment `city` as context when missing (only if unchanged/verified) **or** evaluate `address_update` intent separately from complete-field readiness in the harness. Keep mandatory `city` validation before TMS writes. |
+| 2 | `close_politely → ask_clarification` (`intent=unclear`) | **`20`** | `hinglish: 7`, `hi: 6`, `en: 5`, `ta: 2` | `CONV009`: *"You people are useless idiots, stop wasting my time"*; `CONV010`: *"Pagal ho kya..."*; `CONV030`: *"நீங்கள் பயனற்றவர்கள்..."*; `CONV034`: *"तुम लोग बेकार हो..."* | **Extraction (`deterministicExtractJson`)** | **Real deterministic fallback gap:** Plural/phrase variants (`idiots`, `pagal`, `bekaar`, `बेकार`, `परेशान`, `பயனற்றவர்கள்`, `தொல்லை`) miss the regex (`\bidiot\b` didn't match plural `idiots`!). | Expand multilingual abuse regex (add plural `idiots`, Hindi/Hinglish/Tamil abuse & harassment phrases) with negative controls. |
+| 3 | `prepaid → ask_clarification` (`intent=unclear`) | **`11`** | `hi: 8`, `ta: 3` | `CONV011`: *"नकद नहीं था। क्या मैं ऑनलाइन भुगतान कर सकता हूँ?"*; `CONV038`: *"பணம் இல்லை. ஆன்லைனில் செலுத்தலாமா?"* | **Extraction (`deterministicExtractJson`)** | **Real deterministic fallback gap:** Regex matches `प्रीपेड`/`ப்ரீபெய்ட்` but omits native "online payment" (`ऑनलाइन भुगतान`, `ஆன்லைனில் செலுத்த`). | Add native Hindi/Tamil online-payment phrases to the `prepaid` pattern. |
+| 4 | `redirect → ask_clarification` (`intent=reattempt`) | **`11`** | `hi: 4`, `ta: 4`, `hinglish: 3` | `CONV013`: *"Aaj match kaun jeeta?"*; `CONV050`: *"இன்று மேட்ச் யார் ஜெயித்தார்?"* | **Extraction (`deterministicExtractJson`)** | **Real deterministic fallback gap:** `match` / `मैच` / `மேட்ச்` is absent from `off_topic`, so the date tokens `aaj` / `आज` / `இன்று` trigger `reattempt` instead! (They still failed closed to `ask_clarification` because `slot` was missing.) | Add `match|मैच|மேட்ச்|jeeta|जीता|ஜெயித்தார்` to `off_topic` (evaluated before `reattempt`). |
+| 5 | `rto → ask_clarification` (`intent=unclear`) | **`10`** | `hi: 4`, `hinglish: 3`, `ta: 3` | `CONV037`: *"Maine order hi nahi kiya. Cancel karo"*; `CONV064`: *"நான் இதை ஆர்டர் செய்யவில்லை. ரத்து செய்யுங்கள்."*; `CONV074`: *"मैंने यह ऑर्डर नहीं किया। रद्द कीजिए।"* | **Extraction (`deterministicExtractJson`)** | **Real gap + intentional safety split:** Phrases like `order hi nahi kiya`, `रद्द कीजिए`, and `ரத்து செய்யுங்கள்` miss `not_ordered` / `rto` patterns. | Expand `not_ordered` patterns carefully, while **never** relaxing `canTriggerRto()` explicit-refusal + confirmation gates. |
+| 6 | `rto → ask_clarification` (`intent=rto`) | **`6`** | `hi: 4`, `ta: 2` | `CONV019`: *"अब नहीं चाहिए, वापस ले जाइए।"*; `CONV216`: *"இனி வேண்டாம், திருப்பி அனுப்புங்கள்."* | **Refusal policy (`evaluateExplicitRefusal`)** | **Conservative safety gate (intentional pending review):** Extractor correctly detected `rto`, but `evaluateExplicitRefusal()` did not recognize these Hindi/Tamil refusal phrasings as explicit refusal. | Expand `evaluateExplicitRefusal()` multilingual explicit-refusal patterns with strict negative tests (negated/quoted/ambiguous refusals must stay rejected). |
+| 7 | `rto → ask_clarification` (`intent=not_ordered`) | **`5`** | `en: 5` | `CONV004`: *"I never ordered this. Cancel it."* (`turn 2`: *"Yes, correct"*) | **Policy / Single-turn vs Multi-turn** | **Intentional safety design:** Single-turn `"I never ordered this"` is flagged `ambiguous: true` to prevent unauthorized RTO without confirmation. | Keep `ambiguous: true` on turn 1; support multi-turn confirmation simulation in harness so turn 2 can be evaluated cleanly against ops/confirmation policy. |
+| 8 | `redirect → ask_clarification` (`intent=unclear`) | **`4`** | `en: 3`, `hinglish: 1` | `CONV047`: *"Can you recommend a good phone?"*; `CONV277`: *"Ek accha phone batao"* | **Extraction (`deterministicExtractJson`)** | **Real deterministic fallback gap** (naturally better handled by an LLM when authorized in M3.2 live validation). | Keep conservative fallback for open-domain off-topic queries; optionally add narrow obvious product-recommendation pattern. |
+
+## 2. Language Detection Failures (36 / 264 — All `hinglish → en`)
+
+All **`36`** language mismatches occurred on **Hinglish** rows predicted as **`en`** (0 misses on `en`, `hi`, or `ta`). Examples:
+- `CONV005`: *"Address galat hai. Flat 302... Reliance Fresh ke paas, pincode 226010"*
+- `CONV010`: *"Pagal ho kya, baar baar message kyun"*
+- `CONV020`: *"Ghar ka number missing tha..."*
+- `CONV033`: *"Discount do toh le lunga"*
+- `CONV072`: *"Tum log bekaar ho, dimaag mat khao"*
+
+**Root cause:** `deterministicExtractJson()` in `src/lib/agent/extractor.ts` checks a small fixed Hinglish token list (`kal|aaj|parso|subah|dopahar|shaam|nahi|nahin|chahiye|bhej|kar|mera|mujhe|bhai|haan|ji`) that omits high-frequency Hinglish markers (`hai`, `tha`, `galat`, `ghar`, `paas`, `kya`, `kyun`, `tum`, `log`, `bekaar`, `pagal`, `mat`, `toh`, `lunga`, `karo`, `batao`, `accha`, `kitna`).
+
+**Smallest safe fix:** Add unambiguous Hinglish stopwords (`hai`, `galat`, `ghar`, `paas`, `kya`, `kyun`, `tum`, `bekaar`, `pagal`, `toh`, `karo`, `batao`, `accha`, `kitna`) with negative English-only tests.
+
+## 3. Recommended Next Fix Sequence (Separate Approved Patch)
+
+1. Update `SampleConversationRowSchema` in `src/lib/eval/harness.ts` to accept `customer_turns: string[]` and `gold.must_reject_pincode: boolean | string | null` (backward-compatible with existing synthetic fixture).
+2. Add the targeted deterministic regex updates above (plural `idiots`, Hindi/Tamil/Hinglish abuse, Hindi/Tamil online-payment, `match`/`मैच`/`மேட்ச்` off-topic, expanded Hinglish markers) with positive + negative regression tests.
+3. Preserve **every** existing safety gate (`canTriggerRto()`, explicit refusal, mandatory `city` + pincode serviceability, confirmation lifecycle, `STOP` precedence).
+4. Re-run the exact same 300-row official benchmark and report before/after numbers honestly (and later run M3.2 live LLM comparison when separately authorized).
