@@ -1088,6 +1088,14 @@ export interface StoreTx {
     tenantId: string,
     checkId: string
   ): Promise<ServiceabilityCheckRecord | null>;
+  /**
+   * Optional transaction-scoped, advisory-locked brand policy lookup executed
+   * on the active transaction client (never an independent pool connection).
+   */
+  getBrandConfigLocked?(
+    tenantId: string,
+    brandId: string
+  ): Promise<import("./brand-config").BrandConfig>;
   createAuthorizationSnapshot(
     rec: Omit<ActionAuthorizationSnapshot, "created_at">
   ): Promise<ActionAuthorizationSnapshot>;

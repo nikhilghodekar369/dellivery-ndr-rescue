@@ -274,35 +274,49 @@ export class PostgresBrandConfigStore implements BrandConfigStore {
 
   async upsertBrandConfig(raw: unknown): Promise<BrandConfig> {
     const cfg = validateBrandConfig(raw);
-    const res = await this.pool.query(
-      `INSERT INTO brand_configs (
-         tenant_id, brand_id, display_name, supported_languages, default_language,
-         tone, allowed_actions, reminder_enabled, allow_discounts, allow_refunds, allow_free_delivery,
-         updated_at
-       ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7::jsonb,$8,FALSE,FALSE,FALSE,clock_timestamp())
-       ON CONFLICT (tenant_id, brand_id) DO UPDATE SET
-         display_name = EXCLUDED.display_name,
-         supported_languages = EXCLUDED.supported_languages,
-         default_language = EXCLUDED.default_language,
-         tone = EXCLUDED.tone,
-         allowed_actions = EXCLUDED.allowed_actions,
-         reminder_enabled = EXCLUDED.reminder_enabled,
-         updated_at = clock_timestamp()
-       RETURNING tenant_id`,
-      [
-        cfg.tenantId,
-        cfg.brandId,
-        cfg.displayName ?? null,
-        JSON.stringify(cfg.supportedLanguages),
-        cfg.defaultLanguage,
-        cfg.tone,
-        JSON.stringify(cfg.allowedActions),
-        cfg.reminderEnabled,
-      ]
-    );
-    if (!res.rows[0]) {
-      throw new Error("Failed to persist brand configuration");
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext('brand_config'), hashtext($1 || ':' || $2))`,
+        [cfg.tenantId, cfg.brandId]
+      );
+      const res = await client.query(
+        `INSERT INTO brand_configs (
+           tenant_id, brand_id, display_name, supported_languages, default_language,
+           tone, allowed_actions, reminder_enabled, allow_discounts, allow_refunds, allow_free_delivery,
+           updated_at
+         ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7::jsonb,$8,FALSE,FALSE,FALSE,clock_timestamp())
+         ON CONFLICT (tenant_id, brand_id) DO UPDATE SET
+           display_name = EXCLUDED.display_name,
+           supported_languages = EXCLUDED.supported_languages,
+           default_language = EXCLUDED.default_language,
+           tone = EXCLUDED.tone,
+           allowed_actions = EXCLUDED.allowed_actions,
+           reminder_enabled = EXCLUDED.reminder_enabled,
+           updated_at = clock_timestamp()
+         RETURNING tenant_id`,
+        [
+          cfg.tenantId,
+          cfg.brandId,
+          cfg.displayName ?? null,
+          JSON.stringify(cfg.supportedLanguages),
+          cfg.defaultLanguage,
+          cfg.tone,
+          JSON.stringify(cfg.allowedActions),
+          cfg.reminderEnabled,
+        ]
+      );
+      if (!res.rows[0]) {
+        throw new Error("Failed to persist brand configuration");
+      }
+      await client.query("COMMIT");
+      return cfg;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
-    return cfg;
   }
 }

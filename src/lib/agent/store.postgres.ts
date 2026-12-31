@@ -2270,6 +2270,12 @@ export class PostgresConversationStore implements ConversationStore {
         };
       },
 
+      getBrandConfigLocked: async (tenantId, brandId) => {
+        const { PostgresBrandConfigStore } = await import("./brand-config");
+        const helper = new PostgresBrandConfigStore(this.pool);
+        return helper.getBrandConfigLocked(client, tenantId, brandId);
+      },
+
       getServiceabilityCheck: async (tenantId, checkId) => {
         const res = await client.query<Record<string, unknown>>(
           `SELECT * FROM serviceability_checks WHERE tenant_id = $1 AND id = $2`,

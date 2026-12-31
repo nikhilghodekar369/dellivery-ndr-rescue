@@ -45,6 +45,7 @@ import {
 } from "./rules";
 import type { DeliverySlot } from "./types";
 import {
+  InMemoryBrandConfigStore,
   isActionAllowedForBrand,
   type BrandConfigStore,
 } from "./brand-config";
@@ -569,10 +570,20 @@ export async function runSingleTmsExecutionStep(
       }
       const action = op.action as ConfirmableActionType;
       if (deps.brandConfigStore) {
-        const brandConfig = await deps.brandConfigStore.getBrandConfig(
-          authTenantId,
-          conv.brand_id
-        );
+        let brandConfig;
+        if (typeof tx.getBrandConfigLocked === "function") {
+          brandConfig = await tx.getBrandConfigLocked(
+            authTenantId,
+            conv.brand_id
+          );
+        } else if (deps.brandConfigStore instanceof InMemoryBrandConfigStore) {
+          brandConfig = await deps.brandConfigStore.getBrandConfig(
+            authTenantId,
+            conv.brand_id
+          );
+        } else {
+          return blockPreDispatch("brand_policy_lock_unavailable", "blocked");
+        }
         if (!isActionAllowedForBrand(brandConfig, action)) {
           return blockPreDispatch("brand_action_not_allowed", "blocked");
         }
