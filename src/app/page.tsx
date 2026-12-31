@@ -159,6 +159,7 @@ export default function OpsDashboardPage() {
   const [items, setItems] = useState<OpsQueueItem[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [authChecked, setAuthChecked] = useState(false);
   const [unauthenticated, setUnauthenticated] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
@@ -230,6 +231,7 @@ export default function OpsDashboardPage() {
         setItems([]);
       } finally {
         setLoading(false);
+        setAuthChecked(true);
       }
     },
     []
@@ -346,6 +348,16 @@ export default function OpsDashboardPage() {
     setReasonFilter("");
     void loadData(false, { search: "", state: "", opStatus: "", reason: "" });
   };
+
+  if (!authChecked) {
+    return (
+      <main className="min-h-screen bg-slate-50 text-slate-900 flex items-center justify-center p-6">
+        <div className="rounded-lg border border-slate-200 bg-white px-6 py-4 text-sm text-slate-600 shadow-sm">
+          Checking session…
+        </div>
+      </main>
+    );
+  }
 
   if (unauthenticated) {
     return (
