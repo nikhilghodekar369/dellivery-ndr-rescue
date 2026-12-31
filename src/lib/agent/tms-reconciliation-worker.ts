@@ -827,3 +827,149 @@ export async function escalateExternalResultConflict(
     })
   );
 }
+
+/**
+ * Forward-compatible causal correlation capability profile (OFFLINE ONLY).
+ *
+ * NOT wired into the active sandbox adapter (`evaluateReadBackEvidence()` remains
+ * fail-closed by default). A future TMS adapter may call this ONLY after the
+ * provider contract guarantees correlation IDs, monotonic versions, and server
+ * timestamps.
+ */
+export const CAUSAL_CORRELATION_PROFILE_VERSION =
+  "causal-correlation-v1-offline-only";
+
+export interface CausalReadBackInput {
+  action: OperationRecord["action"];
+  expectedAwb: string;
+  expectedOperationId: string;
+  expectedIdempotencyKey: string;
+  beforeVersion: number;
+  dispatchIntentAt: string;
+  /** Result of comparing observed shipment fields against the intended action. */
+  expectedStateMatched: boolean;
+  response: unknown;
+}
+
+export function evaluateCausalReadBackEvidence(
+  input: CausalReadBackInput
+): EvaluatedReadBack {
+  if (
+    input.response === null ||
+    typeof input.response !== "object" ||
+    Array.isArray(input.response)
+  ) {
+    return {
+      classification: "inconclusive",
+      evidenceCodes: ["MALFORMED_RESPONSE_NOT_OBJECT"],
+      sourceUpdatedAt: null,
+      sourceVersion: null,
+    };
+  }
+  const body = input.response as Record<string, unknown>;
+  if (body.awb !== input.expectedAwb) {
+    return {
+      classification: "inconclusive",
+      evidenceCodes: ["AWB_MISMATCH"],
+      sourceUpdatedAt: null,
+      sourceVersion: null,
+    };
+  }
+
+  const rawOpId = typeof body.operation_id === "string" && body.operation_id.trim().length > 0
+    ? body.operation_id.trim()
+    : null;
+  const rawIdemKey = typeof body.idempotency_key === "string" && body.idempotency_key.trim().length > 0
+    ? body.idempotency_key.trim()
+    : null;
+  const rawUpdatedAt = typeof body.source_updated_at === "string" && body.source_updated_at.trim().length > 0
+    ? body.source_updated_at.trim()
+    : null;
+  const rawVersion = typeof body.source_version === "number" && Number.isInteger(body.source_version)
+    ? body.source_version
+    : null;
+  const versionStr = rawVersion !== null ? String(rawVersion) : null;
+
+  // Contradictory shipment state is never verified even if correlation/version match.
+  if (!input.expectedStateMatched) {
+    return {
+      classification: "inconclusive",
+      evidenceCodes: ["CONTRADICTORY_SHIPMENT_STATE"],
+      sourceUpdatedAt: rawUpdatedAt,
+      sourceVersion: versionStr,
+    };
+  }
+
+  // No correlation fields present -> cannot attribute matching state to this operation.
+  if (rawOpId === null && rawIdemKey === null) {
+    return {
+      classification: "state_matches_unattributed",
+      evidenceCodes: ["NO_CORRELATION_FIELDS"],
+      sourceUpdatedAt: rawUpdatedAt,
+      sourceVersion: versionStr,
+    };
+  }
+
+  // Any present correlation field that mismatches immediately rejects verification.
+  if (rawOpId !== null && rawOpId !== input.expectedOperationId) {
+    return {
+      classification: "state_matches_unattributed",
+      evidenceCodes: ["OPERATION_ID_MISMATCH"],
+      sourceUpdatedAt: rawUpdatedAt,
+      sourceVersion: versionStr,
+    };
+  }
+  if (rawIdemKey !== null && rawIdemKey !== input.expectedIdempotencyKey) {
+    return {
+      classification: "state_matches_unattributed",
+      evidenceCodes: ["IDEMPOTENCY_KEY_MISMATCH"],
+      sourceUpdatedAt: rawUpdatedAt,
+      sourceVersion: versionStr,
+    };
+  }
+
+  // Freshness timestamp required and must be strictly newer than dispatch_intent_at.
+  if (rawUpdatedAt === null) {
+    return {
+      classification: "inconclusive",
+      evidenceCodes: ["MISSING_FRESHNESS_TIMESTAMP"],
+      sourceUpdatedAt: null,
+      sourceVersion: versionStr,
+    };
+  }
+  const updatedMs = Date.parse(rawUpdatedAt);
+  const dispatchMs = Date.parse(input.dispatchIntentAt);
+  if (!Number.isFinite(updatedMs) || !Number.isFinite(dispatchMs) || updatedMs <= dispatchMs) {
+    return {
+      classification: "inconclusive",
+      evidenceCodes: ["STALE_OR_INVALID_TIMESTAMP"],
+      sourceUpdatedAt: rawUpdatedAt,
+      sourceVersion: versionStr,
+    };
+  }
+
+  // Monotonic source_version required and must exceed pre-dispatch baseline.
+  if (rawVersion === null) {
+    return {
+      classification: "inconclusive",
+      evidenceCodes: ["MISSING_SOURCE_VERSION"],
+      sourceUpdatedAt: rawUpdatedAt,
+      sourceVersion: null,
+    };
+  }
+  if (rawVersion <= input.beforeVersion) {
+    return {
+      classification: "inconclusive",
+      evidenceCodes: ["SOURCE_VERSION_NOT_NEWER"],
+      sourceUpdatedAt: rawUpdatedAt,
+      sourceVersion: versionStr,
+    };
+  }
+
+  return {
+    classification: "verified_applied",
+    evidenceCodes: ["CAUSAL_CORRELATION_AND_FRESHNESS_VERIFIED"],
+    sourceUpdatedAt: rawUpdatedAt,
+    sourceVersion: versionStr,
+  };
+}
