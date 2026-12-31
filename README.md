@@ -29,7 +29,7 @@ PostgreSQL-backed, safety-first Non-Delivery Report (NDR) rescue agent with mult
    - `OPS_API_TOKEN` and `OPS_SESSION_SECRET` (random operator login token & cookie HMAC secret; fail-closed if unset)
    - `EVAL_ENDPOINTS_ENABLED` (`false` in normal ops; `true` only when exposing eval endpoints)
    - Optional (Stage 5D live LLM): `LLM_BASE_URL` / `OPENAI_BASE_URL`, `LLM_API_KEY` / `OPENAI_API_KEY`, `LLM_MODEL` / `OPENAI_MODEL`
-3. **Create database and apply all 3 migrations (idempotent):**
+3. **Create database and apply all 5 migrations (idempotent):**
    ```bash
    createdb dellivery_ndr_rescue
    npm run db:init -- --all --confirm-db=dellivery_ndr_rescue
@@ -38,6 +38,8 @@ PostgreSQL-backed, safety-first Non-Delivery Report (NDR) rescue agent with mult
    - `migrations/001_initial_schema.sql`
    - `migrations/002_stage4bc2c3_persistence.sql`
    - `migrations/003_stage5a_gap_closure.sql`
+   - `migrations/004_ndr_poll_runs.sql`
+   - `migrations/005_ndr_poll_lease_fencing.sql`
    Running `db:init` a second time safely skips already-applied migrations.
 4. **Typecheck, test, build, and run:**
    ```bash
@@ -107,6 +109,9 @@ PostgreSQL-backed, safety-first Non-Delivery Report (NDR) rescue agent with mult
 - [docs/wave1-reconciliation-and-takeover-audit.md](./docs/wave1-reconciliation-and-takeover-audit.md) — Wave 1 `unknown` & human-takeover root-cause audit.
 - [docs/stage-5c-wave1-results.md](./docs/stage-5c-wave1-results.md) & [docs/stage-5c-wave1-output.txt](./docs/stage-5c-wave1-output.txt) — sanitized Wave 1 live sandbox log.
 - [docs/stage-5d-llm-validation-plan.md](./docs/stage-5d-llm-validation-plan.md) — 17-case multilingual LLM test matrix.
+- [docs/evaluation/g1-handler-path-wave1-report.md](./docs/evaluation/g1-handler-path-wave1-report.md) & [docs/evaluation/g1-handler-path-report.json](./docs/evaluation/g1-handler-path-report.json) — official 300-row offline handler-path G1 evaluation (`279/300` = `93.00%`, dual-mode `shipmentCity` provenance audit, `183/183` confirm-safe).
+- [docs/security/wave2-security-and-ops-readiness.md](./docs/security/wave2-security-and-ops-readiness.md) — Wave 2 security, pool/TLS/backup, poller/G2 concurrency, and deployment/rollback readiness.
+- [docs/submission-readiness-and-traceability.md](./docs/submission-readiness-and-traceability.md) — multi-dimension readiness dashboard, M1–M6/G1–G2/B1–B3 traceability matrix, voice-fallback feasibility, and commit plan.
 - [docs/demo-script.md](./docs/demo-script.md) — 5-minute evaluator demo walkthrough.
 - `docs/screenshots/` — Stage 5E live Chrome screenshots (`login`, `dashboard`, `filtered queue`, `case detail`, `human takeover`).
 
@@ -119,6 +124,6 @@ PostgreSQL-backed, safety-first Non-Delivery Report (NDR) rescue agent with mult
 
 ## AI Usage Log
 
-This repository was developed with AI-assisted coding (Antigravity) across architecture review, PostgreSQL persistence, reconciliation safeguards, tests, and documentation. All critical behaviors — authorization gates, idempotency, `STOP`/takeover precedence, AEAD encryption, PII masking, live TMS sandbox execution, and live Railway deployment — were explicitly verified through automated tests (`228/228` passing), real PostgreSQL 16 concurrency checks, and live browser/HTTP checks.
+This repository was developed with AI-assisted coding (Antigravity) across architecture review, PostgreSQL persistence, reconciliation safeguards, tests, and documentation. Critical behaviors — authorization gates, idempotency, `STOP`/takeover precedence, AEAD encryption, PII masking, live TMS sandbox execution, and live Railway deployment — were verified through automated unit/integration tests (see [docs/submission-readiness-and-traceability.md](./docs/submission-readiness-and-traceability.md)), real PostgreSQL 16 concurrency suites (Gate 1 `10/10`, G2 `4/4`), and live browser/HTTP checks.
 
-**Current honest gaps:** Official 300-row G1 `sample_conversations.jsonl` fixture was not available locally (`officialBenchmark: false` synthetic 14-case run documented in `docs/g1-synthetic-baseline-report.json`); outbound voice fallback (B1) is not implemented; TMS read-back lacks correlation/version IDs so writes honestly stay `state_matches_unattributed` / `tms_verified: false`.
+**Current honest gaps:** Live third-party LLM extraction (`Stage 5D`) remains blocked by provider availability/approval (offline official 300-row G1 handler-path eval runs deterministically at `279/300` = `93.00%` with `0` real TMS writes and `0` paid LLM calls); outbound voice fallback (B1) is not implemented; Railway `APP_PUBLIC_ORIGIN`, PostgreSQL TLS (`pg_stat_ssl`), and backups remain unconfigured/unverified; TMS read-back lacks correlation/version IDs so live writes honestly stay `state_matches_unattributed` / `tms_verified: false`.
