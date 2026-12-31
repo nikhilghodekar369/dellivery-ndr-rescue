@@ -447,7 +447,7 @@ export function deterministicExtractJson(
     intentConfidence = 0.93;
     ambiguous = false;
   } else if (
-    /\b(?:refund|discount|cashback|free\s+delivery|\d+\s*%\s*off)\b/i.test(
+    /\b(?:refund|discount|cashback|free\s+delivery|free\s+shipping|chhoot|\d+\s*%\s*off)\b|रिफंड|डिस्काउंट|कैशबैक|फ्री\s*डिलीवरी|छूट|தள்ளுபடி|பணம்\s*திரும்ப/i.test(
       maskedMessage
     )
   ) {
@@ -472,7 +472,7 @@ export function deterministicExtractJson(
     ambiguous = false;
   } else if (
     hasLocalAddress ||
-    /\b(?:address|pincode|pin\s*code|flat|house|road|street)\b|पता|पिन\s*कोड|मुகவரி|முகவரி/i.test(
+    /\b(?:address|pincode|pin\s*code|flat|house|road|street)\b|पता|पिन\s*कोड|முகவரி|பின்\s*கோடு|பின்கோடு/i.test(
       maskedMessage
     )
   ) {

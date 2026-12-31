@@ -639,4 +639,59 @@ describe("extractor error handling & provider safeguards", () => {
     assert.equal(parse({ masked_message: "YES", has_pending_confirmation: true }).intent, "confirm_yes");
     assert.equal(parse({ masked_message: "NO", has_pending_confirmation: true }).intent, "confirm_no");
   });
+
+  it("M3.2: covers Tamil pincode, multilingual discount/no_promise, abuse precedence, and negative controls", () => {
+    const parse = (
+      masked_message: string,
+      opts?: { has_pending_confirmation?: boolean; has_local_address_candidate?: boolean }
+    ) =>
+      JSON.parse(
+        deterministicExtractJson(
+          JSON.stringify({
+            masked_message,
+            has_pending_confirmation: opts?.has_pending_confirmation ?? false,
+            has_local_address_candidate: opts?.has_local_address_candidate ?? false,
+            preferred_language: null,
+          })
+        )
+      ) as {
+        language: string;
+        intent: string;
+        ambiguous: boolean;
+        entities: { day_offset: number | null; slot: string | null };
+      };
+
+    // Tamil pincode recognition
+    const taPin = parse("என் பின்கோடு 600001");
+    assert.equal(taPin.language, "ta");
+    assert.equal(taPin.intent, "address_update");
+    assert.equal(taPin.ambiguous, false);
+
+    // Multilingual discount / refund requests (no_promise)
+    const hiDiscount = parse("मुझे डिस्काउंट या फ्री डिलीवरी दो");
+    assert.equal(hiDiscount.language, "hi");
+    assert.equal(hiDiscount.intent, "refund_or_discount_request");
+
+    const hinglishDiscount = parse("Thoda chhoot de do ya free shipping");
+    assert.equal(hinglishDiscount.intent, "refund_or_discount_request");
+
+    const taDiscount = parse("எனக்கு தள்ளுபடி வேண்டும்");
+    assert.equal(taDiscount.language, "ta");
+    assert.equal(taDiscount.intent, "refund_or_discount_request");
+
+    // Abuse + delivery combo: de-escalation must win over reattempt
+    const abuseCombo = parse("Deliver tomorrow morning you idiot");
+    assert.equal(abuseCombo.intent, "abuse");
+
+    // Negative control: ordinary delivery message is NOT abuse/discount/off_topic
+    const normalReattempt = parse("Please deliver tomorrow morning.");
+    assert.equal(normalReattempt.intent, "reattempt");
+    assert.equal(normalReattempt.entities.day_offset, 1);
+    assert.equal(normalReattempt.entities.slot, "morning");
+
+    // confirm_no with pendingConfirmation never auto-triggers RTO
+    const confirmNo = parse("no", { has_pending_confirmation: true });
+    assert.equal(confirmNo.intent, "confirm_no");
+    assert.equal(confirmNo.ambiguous, false);
+  });
 });
