@@ -65,18 +65,21 @@ if (!fs.existsSync(resolvedFile)) {
 const {
   parseSampleConversationsJsonl,
   runEvalHarness,
-  shouldRejectPincode,
   getRowReasonCode,
 } = await import(
   pathToFileURL(path.join(REPO_ROOT, "src/lib/eval/harness.ts")).href
 );
-const { classifyStopIntent } = await import(
+const { classifyStopIntent, validatePincodeFormat } = await import(
   pathToFileURL(path.join(REPO_ROOT, "src/lib/agent/rules.ts")).href
 );
 const { evaluateExplicitRefusal } = await import(
   pathToFileURL(path.join(REPO_ROOT, "src/lib/agent/persistence-types.ts")).href
 );
-const { extractCustomerMessage, deterministicExtractJson } = await import(
+const {
+  extractCustomerMessage,
+  deterministicExtractJson,
+  extractLocalAddressCandidates,
+} = await import(
   pathToFileURL(path.join(REPO_ROOT, "src/lib/agent/extractor.ts")).href
 );
 
@@ -113,23 +116,12 @@ const summary = await runEvalHarness({
     }
 
     // Deterministic STOP precedence (runs before extractor).
+    // Offline harness never calls the TMS, so tmsWriteAttempted is strictly false.
     const stop = classifyStopIntent(customerText);
     if (stop === "opt_out") {
       return {
         predictedAction: "opt_out",
         predictedLanguage: null,
-        tmsWriteAttempted: true,
-        tmsVerified: false,
-        outboundTurns: 1,
-      };
-    }
-
-    // Deterministic pincode format rejection gate (runs before any address write).
-    if (shouldRejectPincode(row)) {
-      return {
-        predictedAction: "address_update",
-        predictedLanguage: null,
-        pincodeRejected: true,
         tmsWriteAttempted: false,
         tmsVerified: false,
         outboundTurns: 1,
@@ -138,7 +130,7 @@ const summary = await runEvalHarness({
 
     // Actual production deterministic extractor path.
     // Pass preferredLanguage: null so language detection is measured from text,
-    // not copied from fixture metadata.
+    // not copied from fixture metadata. Gold fields are NEVER read for prediction.
     const extracted = await extractCustomerMessage(
       {
         message: customerText,
@@ -160,6 +152,24 @@ const summary = await runEvalHarness({
     }
 
     const actionType = extracted.proposedAction.type;
+
+    // Independent pincode format validation from extracted customer text ONLY
+    // (never reads row.pincode, row.must_reject_pincode, or row.gold.*).
+    if (actionType === "address_update") {
+      const localPin =
+        extractLocalAddressCandidates(customerText).pincode ??
+        (/\b(\d{4,5}|\d{7,8})\b/.exec(customerText)?.[1] ?? null);
+      if (localPin !== null && !validatePincodeFormat(localPin).valid) {
+        return {
+          predictedAction: "address_update",
+          predictedLanguage: extracted.language,
+          pincodeRejected: true,
+          tmsWriteAttempted: false,
+          tmsVerified: false,
+          outboundTurns: 1,
+        };
+      }
+    }
     // Preserve refusal gating: rto only counts as write-eligible with explicit refusal.
     const explicitRefusal =
       actionType === "rto"

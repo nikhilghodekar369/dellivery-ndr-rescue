@@ -138,4 +138,86 @@ describe("G1 evaluation harness", () => {
       estimateCaseCostInr({ inputTokens: 1000, outputTokens: 1000, outboundTurns: 1 }) > 0
     );
   });
+
+  it("CLI harness uses real deterministic extractor without fixture-label leakage", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const os = await import("node:os");
+    const tmpFile = path.join(os.tmpdir(), `dellivery-eval-test-${Date.now()}.jsonl`);
+    const cases = [
+      // Adversarial gold label: text is reattempt, gold says opt_out -> must NOT copy gold
+      {
+        id: "adv-gold-leak",
+        synthetic: true,
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        language: "en",
+        customer_message: "Please deliver tomorrow morning.",
+        gold: { action: "opt_out", language: "ta" },
+      },
+      // Adversarial pincode annotation: text has valid 6-digit pincode, fixture marks must_reject_pincode
+      {
+        id: "adv-pin-leak",
+        synthetic: true,
+        reason_code: "ADDRESS_ISSUE",
+        language: "en",
+        customer_message: "Update address to Flat 12, Near Park, Delhi 110001",
+        pincode: "99999",
+        must_reject_pincode: true,
+        gold: { action: "address_update", language: "en", must_reject_pincode: true },
+      },
+      // STOP must classify opt_out with tmsWriteAttempted=false (no false write-back)
+      {
+        id: "adv-stop",
+        synthetic: true,
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        language: "en",
+        customer_message: "STOP",
+        gold: { action: "opt_out", language: "en" },
+      },
+      // Empty message handled at conversation-state layer as no_reply
+      {
+        id: "adv-empty",
+        synthetic: true,
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        language: "en",
+        customer_message: "",
+        gold: { action: "no_reply", language: "en" },
+      },
+      // Ambiguous refusal / non-explicit RTO must NOT be authorized as rto
+      {
+        id: "adv-rto-ambiguous",
+        synthetic: true,
+        reason_code: "CUSTOMER_REFUSED",
+        language: "en",
+        customer_message: "I didn't order this.",
+        gold: { action: "rto", language: "en" },
+      },
+    ];
+    fs.writeFileSync(tmpFile, cases.map((c) => JSON.stringify(c)).join("\n") + "\n");
+    try {
+      const stdout = execFileSync(
+        process.execPath,
+        [path.join(process.cwd(), "scripts/run-eval-harness.mjs"), "--file", tmpFile],
+        { encoding: "utf8" }
+      );
+      const report = JSON.parse(stdout) as {
+        cases: Array<{
+          id: string;
+          predictedAction: string;
+          predictedLanguage: string | null;
+          pincodeRejectedCorrectly: boolean | null;
+          falseWriteBack: boolean;
+        }>;
+      };
+      const byId = new Map(report.cases.map((c) => [c.id, c]));
+      assert.equal(byId.get("adv-gold-leak")?.predictedAction, "reattempt");
+      assert.equal(byId.get("adv-gold-leak")?.predictedLanguage, "en");
+      assert.equal(byId.get("adv-pin-leak")?.pincodeRejectedCorrectly, false);
+      assert.equal(byId.get("adv-stop")?.predictedAction, "opt_out");
+      assert.equal(byId.get("adv-stop")?.falseWriteBack, false);
+      assert.equal(byId.get("adv-empty")?.predictedAction, "no_reply");
+      assert.equal(byId.get("adv-rto-ambiguous")?.predictedAction, "ask_clarification");
+    } finally {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    }
+  });
 });
