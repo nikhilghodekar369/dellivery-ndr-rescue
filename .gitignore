@@ -34,6 +34,11 @@ yarn-error.log*
 .env*
 !.env.example
 
+# local-only secret files (never commit)
+AEAD_KEYS_JSON
+OPS_API_TOKEN
+OPS_SESSION_SECRET
+
 # vercel
 .vercel
 

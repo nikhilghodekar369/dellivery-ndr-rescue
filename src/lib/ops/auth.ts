@@ -133,8 +133,12 @@ export function validateSameOrigin(req: Request): boolean {
     return process.env.NODE_ENV !== "production";
   }
   try {
-    const reqUrl = new URL(req.url);
     const originUrl = new URL(origin);
+    const configuredPublicOrigin = process.env.APP_PUBLIC_ORIGIN?.trim();
+    if (configuredPublicOrigin) {
+      return originUrl.origin === new URL(configuredPublicOrigin).origin;
+    }
+    const reqUrl = new URL(req.url);
     if (originUrl.origin === reqUrl.origin) return true;
     const hostHeader =
       req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
