@@ -36,6 +36,7 @@ export interface NdrPollRunRecord {
   perPage: number;
   pagesCompleted: number;
   leaseOwner: string | null;
+  leaseToken: number;
   leaseExpiresAt: string | null;
   counts: Record<NdrIngestionOutcomeKind, number>;
   lastErrorCode: string | null;
@@ -49,27 +50,36 @@ export interface NdrPollRunStore {
     perPage: number;
     leaseDurationMs: number;
   }): Promise<NdrPollRunRecord | null>;
+  /** Returns true ONLY if (id, tenant_id, lease_owner, lease_token, status='in_progress') matched (rowCount === 1). */
   recordPageProgress(params: {
     runId: string;
     tenantId: string;
     workerId: string;
+    leaseToken: number;
     nextPage: number;
     pagesCompleted: number;
     counts: Record<NdrIngestionOutcomeKind, number>;
     leaseDurationMs: number;
-  }): Promise<void>;
+  }): Promise<boolean>;
+  /** Returns true ONLY if (id, tenant_id, lease_owner, lease_token, status='in_progress') matched (rowCount === 1). */
   finishRun(params: {
     runId: string;
     tenantId: string;
     workerId: string;
+    leaseToken: number;
     status: Exclude<PollRunStatus, "in_progress">;
     counts: Record<NdrIngestionOutcomeKind, number>;
     lastErrorCode: string | null;
-  }): Promise<void>;
+  }): Promise<boolean>;
 }
 
 export interface NdrPollerResult {
-  status: "skipped_active_lease" | "completed" | "paused_max_pages" | "failed";
+  status:
+    | "skipped_active_lease"
+    | "completed"
+    | "paused_max_pages"
+    | "lease_lost"
+    | "failed";
   runId: string | null;
   pagesProcessed: number;
   counts: Record<NdrIngestionOutcomeKind, number>;
@@ -125,7 +135,9 @@ export class PostgresNdrPollRunStore implements NdrPollRunStore {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      // First attempt to reclaim an expired in_progress run for crash recovery.
+      // First attempt to reclaim an expired in_progress run for crash recovery,
+      // monotonically incrementing lease_token so any stale lease holder is fenced out
+      // even if it shares the same workerId.
       const reclaim = await client.query<{
         id: string;
         tenant_id: string;
@@ -135,12 +147,14 @@ export class PostgresNdrPollRunStore implements NdrPollRunStore {
         per_page: number;
         pages_completed: number;
         lease_owner: string | null;
+        lease_token: string | number;
         lease_expires_at: Date | string | null;
         counts_json: Record<string, number> | null;
         last_error_code: string | null;
       }>(
         `UPDATE ndr_poll_runs
          SET lease_owner = $2,
+             lease_token = lease_token + 1,
              lease_expires_at = clock_timestamp() + ($3::int * interval '1 millisecond'),
              updated_at = clock_timestamp()
          WHERE tenant_id = $1
@@ -175,13 +189,14 @@ export class PostgresNdrPollRunStore implements NdrPollRunStore {
         per_page: number;
         pages_completed: number;
         lease_owner: string | null;
+        lease_token: string | number;
         lease_expires_at: Date | string | null;
         counts_json: Record<string, number> | null;
         last_error_code: string | null;
       }>(
         `INSERT INTO ndr_poll_runs
-           (id, tenant_id, mode, status, next_page, per_page, pages_completed, lease_owner, lease_expires_at, counts_json)
-         VALUES ($1, $2, $3, 'in_progress', 1, $4, 0, $5, clock_timestamp() + ($6::int * interval '1 millisecond'), '{}'::jsonb)
+           (id, tenant_id, mode, status, next_page, per_page, pages_completed, lease_owner, lease_token, lease_expires_at, counts_json)
+         VALUES ($1, $2, $3, 'in_progress', 1, $4, 0, $5, 1, clock_timestamp() + ($6::int * interval '1 millisecond'), '{}'::jsonb)
          RETURNING *`,
         [
           id,
@@ -209,58 +224,72 @@ export class PostgresNdrPollRunStore implements NdrPollRunStore {
     runId: string;
     tenantId: string;
     workerId: string;
+    leaseToken: number;
     nextPage: number;
     pagesCompleted: number;
     counts: Record<NdrIngestionOutcomeKind, number>;
     leaseDurationMs: number;
-  }): Promise<void> {
-    await this.pool.query(
+  }): Promise<boolean> {
+    const res = await this.pool.query(
       `UPDATE ndr_poll_runs
-       SET next_page = $4,
-           pages_completed = $5,
-           counts_json = $6::jsonb,
-           lease_expires_at = clock_timestamp() + ($7::int * interval '1 millisecond'),
+       SET next_page = $5,
+           pages_completed = $6,
+           counts_json = $7::jsonb,
+           lease_expires_at = clock_timestamp() + ($8::int * interval '1 millisecond'),
            updated_at = clock_timestamp()
-       WHERE id = $1 AND tenant_id = $2 AND lease_owner = $3 AND status = 'in_progress'`,
+       WHERE id = $1
+         AND tenant_id = $2
+         AND lease_owner = $3
+         AND lease_token = $4
+         AND status = 'in_progress'`,
       [
         params.runId,
         params.tenantId,
         params.workerId,
+        params.leaseToken,
         params.nextPage,
         params.pagesCompleted,
         JSON.stringify(params.counts),
         params.leaseDurationMs,
       ]
     );
+    return (res.rowCount ?? 0) === 1;
   }
 
   async finishRun(params: {
     runId: string;
     tenantId: string;
     workerId: string;
+    leaseToken: number;
     status: Exclude<PollRunStatus, "in_progress">;
     counts: Record<NdrIngestionOutcomeKind, number>;
     lastErrorCode: string | null;
-  }): Promise<void> {
-    await this.pool.query(
+  }): Promise<boolean> {
+    const res = await this.pool.query(
       `UPDATE ndr_poll_runs
-       SET status = $4,
-           counts_json = $5::jsonb,
-           last_error_code = $6,
+       SET status = $5,
+           counts_json = $6::jsonb,
+           last_error_code = $7,
            lease_owner = NULL,
            lease_expires_at = NULL,
            completed_at = clock_timestamp(),
            updated_at = clock_timestamp()
-       WHERE id = $1 AND tenant_id = $2 AND lease_owner = $3`,
+       WHERE id = $1
+         AND tenant_id = $2
+         AND lease_owner = $3
+         AND lease_token = $4
+         AND status = 'in_progress'`,
       [
         params.runId,
         params.tenantId,
         params.workerId,
+        params.leaseToken,
         params.status,
         JSON.stringify(params.counts),
         params.lastErrorCode,
       ]
     );
+    return (res.rowCount ?? 0) === 1;
   }
 }
 
@@ -273,6 +302,7 @@ function mapPollRow(row: {
   per_page: number;
   pages_completed: number;
   lease_owner: string | null;
+  lease_token: string | number;
   lease_expires_at: Date | string | null;
   counts_json: Record<string, number> | null;
   last_error_code: string | null;
@@ -293,6 +323,7 @@ function mapPollRow(row: {
     perPage: Number(row.per_page),
     pagesCompleted: Number(row.pages_completed),
     leaseOwner: row.lease_owner,
+    leaseToken: Number(row.lease_token),
     leaseExpiresAt:
       row.lease_expires_at instanceof Date
         ? row.lease_expires_at.toISOString()
@@ -364,10 +395,11 @@ export async function runNdrPollBatch(deps: {
           counts.manual_investigation > 0 || counts.temporarily_failed > 0
             ? "needs_review"
             : "completed";
-        await deps.runStore.finishRun({
+        const finished = await deps.runStore.finishRun({
           runId: run.id,
           tenantId: run.tenantId,
           workerId: deps.workerId,
+          leaseToken: run.leaseToken,
           status: finalStatus,
           counts,
           lastErrorCode:
@@ -377,6 +409,15 @@ export async function runNdrPollBatch(deps: {
                 ? "PARTIAL_MANUAL_INVESTIGATION"
                 : null,
         });
+        if (!finished) {
+          return {
+            status: "lease_lost",
+            runId: run.id,
+            pagesProcessed,
+            counts,
+            lastErrorCode: "LEASE_FENCING_LOST",
+          };
+        }
         return {
           status: "completed",
           runId: run.id,
@@ -387,15 +428,26 @@ export async function runNdrPollBatch(deps: {
       }
 
       currentPage = nextPage;
-      await deps.runStore.recordPageProgress({
+      const updated = await deps.runStore.recordPageProgress({
         runId: run.id,
         tenantId: run.tenantId,
         workerId: deps.workerId,
+        leaseToken: run.leaseToken,
         nextPage: currentPage,
         pagesCompleted,
         counts,
         leaseDurationMs,
       });
+      if (!updated) {
+        // Stale worker must abort immediately — never continue processing pages.
+        return {
+          status: "lease_lost",
+          runId: run.id,
+          pagesProcessed,
+          counts,
+          lastErrorCode: "LEASE_FENCING_LOST",
+        };
+      }
     }
 
     return {
@@ -414,6 +466,7 @@ export async function runNdrPollBatch(deps: {
       runId: run.id,
       tenantId: run.tenantId,
       workerId: deps.workerId,
+      leaseToken: run.leaseToken,
       status: "failed",
       counts,
       lastErrorCode: code,

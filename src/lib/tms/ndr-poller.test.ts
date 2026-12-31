@@ -49,6 +49,7 @@ function makeInMemoryRunStore() {
     perPage: number;
     pagesCompleted: number;
     leaseOwner: string | null;
+    leaseToken: number;
     leaseExpiresAt: string | null;
     counts: ReturnType<typeof emptyPollCounts>;
     lastErrorCode: string | null;
@@ -69,6 +70,7 @@ function makeInMemoryRunStore() {
         }
         if (run && run.status === "in_progress") {
           run.leaseOwner = p.workerId;
+          run.leaseToken += 1;
           return { ...run, counts: { ...run.counts } };
         }
         run = {
@@ -80,6 +82,7 @@ function makeInMemoryRunStore() {
           perPage: p.perPage,
           pagesCompleted: 0,
           leaseOwner: p.workerId,
+          leaseToken: 1,
           leaseExpiresAt: new Date(Date.now() + p.leaseDurationMs).toISOString(),
           counts: emptyPollCounts(),
           lastErrorCode: null,
@@ -87,26 +90,36 @@ function makeInMemoryRunStore() {
         return { ...run, counts: { ...run.counts } };
       },
       recordPageProgress: async (p: {
+        workerId: string;
+        leaseToken: number;
         nextPage: number;
         pagesCompleted: number;
         counts: ReturnType<typeof emptyPollCounts>;
       }) => {
-        if (!run) return;
+        if (!run || run.status !== "in_progress" || run.leaseOwner !== p.workerId || run.leaseToken !== p.leaseToken) {
+          return false;
+        }
         run.nextPage = p.nextPage;
         run.pagesCompleted = p.pagesCompleted;
         run.counts = { ...p.counts };
+        return true;
       },
       finishRun: async (p: {
+        workerId: string;
+        leaseToken: number;
         status: "completed" | "failed" | "needs_review";
         counts: ReturnType<typeof emptyPollCounts>;
         lastErrorCode: string | null;
       }) => {
-        if (!run) return;
+        if (!run || run.status !== "in_progress" || run.leaseOwner !== p.workerId || run.leaseToken !== p.leaseToken) {
+          return false;
+        }
         run.status = p.status;
         run.counts = { ...p.counts };
         run.lastErrorCode = p.lastErrorCode;
         run.leaseOwner = null;
         run.leaseExpiresAt = null;
+        return true;
       },
     },
   };
@@ -226,5 +239,30 @@ describe("Gate 1: Shared NDR ingestion boundary & durable poller", () => {
     assert.equal(isTmsWebhookEnabled({ TMS_WEBHOOK_ENABLED: "false" }), false);
     assert.equal(isTmsWebhookEnabled({ TMS_WEBHOOK_ENABLED: "true" }), true);
     assert.equal(rejectDisabledTmsWebhook().status, 501);
+  });
+
+  it("aborts immediately with lease_lost when lease_token is superseded", async () => {
+    const runStore = makeInMemoryRunStore();
+    const res = await runNdrPollBatch({
+      runStore: {
+        ...runStore.store,
+        recordPageProgress: async () => false,
+      },
+      tms: {
+        listNdrs: async () => ({ data: [{ ndr_id: "N9", awb: "A9", reason_code: "ADDRESS_ISSUE" }], next_page: 2, page: 1, per_page: 50, total: 2 }) as never,
+      },
+      ingestion: {
+        tenantId: "t1",
+        encryptInboxPayload: (_t: string, id: string, p: string) => `enc:${id}:${p}`,
+        orchestrator: {
+          ingestNdrEvent: async () => ({ deduplicated: false, conversationId: "c-9", state: "CONTACT_PENDING" as const }),
+        },
+      },
+      workerId: "worker-stale",
+      maxPages: 5,
+    });
+    assert.equal(res.status, "lease_lost");
+    assert.equal(res.lastErrorCode, "LEASE_FENCING_LOST");
+    assert.equal(res.pagesProcessed, 1);
   });
 });

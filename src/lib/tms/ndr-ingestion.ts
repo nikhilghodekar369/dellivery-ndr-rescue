@@ -124,12 +124,13 @@ export async function ingestNdrRecord(
         : "default";
   const brandId = brandIdRaw.trim() || "default";
 
+  // Exclude transport `source` from canonical payload hash so identical NDR events
+  // arriving via polling and webhook deduplicate cleanly instead of raising a false conflict.
   const canonicalPayload = canonicalizeJson({
     ndrId,
     awb,
     brandId,
     reasonCode,
-    source: deps.source,
   });
   const payloadHash = sha256Hex(canonicalPayload);
   const eventPayloadEncrypted = deps.encryptInboxPayload(

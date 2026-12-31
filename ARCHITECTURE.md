@@ -32,7 +32,7 @@ flowchart LR
 - **Fail-closed Ops auth & M5 console:** Cookie-only signed HMAC-SHA256 sessions (`OPS_SESSION_SECRET`), `SameSite=Strict`, `HttpOnly`, same-`Origin` CSRF validation, `Cache-Control: no-store`. Console exposes 6 summary cards (including Failed Ops), search/state/opStatus/reason filters, verified vs unverified/unknown/failed badges, masked transcripts, operations history, and chronological event timeline.
 
 ## NDR Lookup Performance & Rate-Limit Strategy (M2)
-- `TmsClient` enforces a process-wide sliding-window cap of **28 req/min** (headroom under the 30 req/min/key limit).
+- `TmsClient` enforces a **process-local** sliding-window cap of **28 req/min** (headroom under the 30 req/min/key limit). **Known limitation:** this limiter is **not** a global credential-level rate limiter across multiple Node.js instances or tenants sharing one TMS API key — multiple instances can collectively exceed 28 req/min, and poller-vs-customer-operation contention remains possible until a shared PostgreSQL/Redis token bucket is introduced.
 - **Confirmed contract:** `GET /v1/ndr?status=open&page=N&per_page=50`. Scanning 2,000 open NDRs requires 40 pages — at 28 req/min, a cold uncached full scan takes **~86 seconds** (plus any 429/5xx backoff), exceeding typical synchronous request timeouts.
 - **Implemented fast-path:** `handlers.ts` calls O(1) `GET /v1/ndr?awb={awb}` (`tms.getNdrByAwb`) first, falling back to `listAllNdrs({ status: "open" })` only when `getNdrByAwb` is absent on a test mock.
 - **Automated NDR ingestion (Gate 1):**
