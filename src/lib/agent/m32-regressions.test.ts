@@ -116,6 +116,58 @@ describe("M3.2 lifecycle, date, multilingual, and policy regressions", () => {
       assert.equal(mixedHinglish.entities.day_offset, 1);
       assert.equal(mixedHinglish.entities.slot, "morning");
     }
+
+    // Genuine mixed-script Hindi + English/digits
+    const mixedHindi = await extractCustomerMessage(
+      {
+        message: "मेरा address update करो, pincode 110001 है",
+        reasonCode: "ADDRESS_ISSUE",
+        preferredLanguage: null,
+        now,
+      },
+      deterministicProvider
+    );
+    assert.equal(mixedHindi.ok, true);
+    if (mixedHindi.ok) {
+      assert.equal(mixedHindi.language, "hi");
+      assert.equal(mixedHindi.intent, "address_update");
+      assert.equal(mixedHindi.entities.pincode, "110001");
+    }
+
+    // Genuine mixed-script Tamil + English
+    const mixedTamil = await extractCustomerMessage(
+      {
+        message: "என் parcel tomorrow morning deliver பண்ணுங்க",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        preferredLanguage: null,
+        now,
+      },
+      deterministicProvider
+    );
+    assert.equal(mixedTamil.ok, true);
+    if (mixedTamil.ok) {
+      assert.equal(mixedTamil.language, "ta");
+      assert.equal(mixedTamil.intent, "reattempt");
+      assert.equal(mixedTamil.entities.day_offset, 1);
+      assert.equal(mixedTamil.entities.slot, "morning");
+    }
+
+    // Natural-language "next week" must not invent an out-of-window day_offset
+    const nextWeekMsg = await extractCustomerMessage(
+      {
+        message: "Please deliver next week.",
+        reasonCode: "FUTURE_DELIVERY_REQUESTED",
+        preferredLanguage: null,
+        now,
+      },
+      deterministicProvider
+    );
+    assert.equal(nextWeekMsg.ok, true);
+    if (nextWeekMsg.ok) {
+      assert.equal(nextWeekMsg.entities.day_offset, null);
+      assert.equal(nextWeekMsg.needsClarification, true);
+      assert.equal(nextWeekMsg.proposedAction.type, "ask_clarification");
+    }
   });
 
   it("maps multilingual discount/refund requests to final proposedAction no_promise", async () => {
@@ -138,6 +190,7 @@ describe("M3.2 lifecycle, date, multilingual, and policy regressions", () => {
       );
       assert.equal(res.ok, true);
       if (res.ok) {
+        assert.equal(res.language, sample.lang);
         assert.equal(res.intent, "refund_or_discount_request");
         assert.equal(res.proposedAction.type, "no_promise");
         assert.equal(res.proposedAction.requires_confirmation, false);
