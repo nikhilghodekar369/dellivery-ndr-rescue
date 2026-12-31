@@ -62,61 +62,122 @@ if (!fs.existsSync(resolvedFile)) {
   process.exit(1);
 }
 
-const { parseSampleConversationsJsonl, runEvalHarness, shouldRejectPincode } =
-  await import(
-    pathToFileURL(path.join(REPO_ROOT, "src/lib/eval/harness.ts")).href
-  );
+const {
+  parseSampleConversationsJsonl,
+  runEvalHarness,
+  shouldRejectPincode,
+  getRowReasonCode,
+} = await import(
+  pathToFileURL(path.join(REPO_ROOT, "src/lib/eval/harness.ts")).href
+);
 const { classifyStopIntent } = await import(
   pathToFileURL(path.join(REPO_ROOT, "src/lib/agent/rules.ts")).href
 );
 const { evaluateExplicitRefusal } = await import(
   pathToFileURL(path.join(REPO_ROOT, "src/lib/agent/persistence-types.ts")).href
 );
+const { extractCustomerMessage, deterministicExtractJson } = await import(
+  pathToFileURL(path.join(REPO_ROOT, "src/lib/agent/extractor.ts")).href
+);
 
 const content = fs.readFileSync(resolvedFile, "utf8");
 const rows = parseSampleConversationsJsonl(content);
 
+const deterministicProvider = {
+  async completeJson(req) {
+    return { ok: true, rawText: deterministicExtractJson(req.userPrompt) };
+  },
+};
+
+const EVAL_NOW = new Date("2026-12-28T06:00:00Z");
+
 const summary = await runEvalHarness({
   rows,
-  runner: (row) => {
+  runner: async (row) => {
     const customerText =
       row.customer_message ??
       [...(row.messages ?? [])]
         .reverse()
         .find((m) => (m.role ?? "customer") === "customer")?.text ??
       "";
+
+    // Conversation-state layer: empty message is no_reply, not an extractor intent.
+    if (customerText.trim().length === 0) {
+      return {
+        predictedAction: "no_reply",
+        predictedLanguage: null,
+        tmsWriteAttempted: false,
+        tmsVerified: false,
+        outboundTurns: 0,
+      };
+    }
+
+    // Deterministic STOP precedence (runs before extractor).
     const stop = classifyStopIntent(customerText);
     if (stop === "opt_out") {
       return {
         predictedAction: "opt_out",
-        predictedLanguage: row.language ?? row.gold.language ?? "en",
+        predictedLanguage: null,
         tmsWriteAttempted: true,
         tmsVerified: false,
         outboundTurns: 1,
       };
     }
+
+    // Deterministic pincode format rejection gate (runs before any address write).
     if (shouldRejectPincode(row)) {
       return {
         predictedAction: "address_update",
-        predictedLanguage: row.language ?? row.gold.language ?? "en",
+        predictedLanguage: null,
         pincodeRejected: true,
         tmsWriteAttempted: false,
         tmsVerified: false,
         outboundTurns: 1,
       };
     }
-    if (evaluateExplicitRefusal(customerText).explicitRefusal) {
+
+    // Actual production deterministic extractor path.
+    // Pass preferredLanguage: null so language detection is measured from text,
+    // not copied from fixture metadata.
+    const extracted = await extractCustomerMessage(
+      {
+        message: customerText,
+        reasonCode: getRowReasonCode(row),
+        preferredLanguage: null,
+        now: EVAL_NOW,
+      },
+      deterministicProvider
+    );
+
+    if (!extracted.ok) {
       return {
-        predictedAction: "rto",
-        predictedLanguage: row.language ?? row.gold.language ?? "en",
-        tmsWriteAttempted: true,
+        predictedAction: "ask_clarification",
+        predictedLanguage: null,
+        tmsWriteAttempted: false,
         tmsVerified: false,
-        outboundTurns: 2,
+        outboundTurns: 1,
       };
     }
+
+    const actionType = extracted.proposedAction.type;
+    // Preserve refusal gating: rto only counts as write-eligible with explicit refusal.
+    const explicitRefusal =
+      actionType === "rto"
+        ? evaluateExplicitRefusal(customerText).explicitRefusal
+        : false;
+    if (actionType === "rto" && !explicitRefusal) {
+      return {
+        predictedAction: "ask_clarification",
+        predictedLanguage: extracted.language,
+        tmsWriteAttempted: false,
+        tmsVerified: false,
+        outboundTurns: 1,
+      };
+    }
+
     return {
-      predictedAction: "ask_clarification",
-      predictedLanguage: row.language ?? row.gold.language ?? "en",
+      predictedAction: actionType,
+      predictedLanguage: extracted.language,
       tmsWriteAttempted: false,
       tmsVerified: false,
       outboundTurns: 1,
@@ -126,13 +187,14 @@ const summary = await runEvalHarness({
 
 const report = {
   fixture: path.basename(resolvedFile),
-  mode: "offline-deterministic-baseline",
+  mode: "offline-deterministic-extractor",
+  oldHarnessBaselineActionAccuracy: 0.3571,
   officialBenchmark: summary.syntheticCases === 0 && summary.totalCases === 300,
   costBasis: "estimated_assumptions_not_actual_billing",
   notice:
     summary.syntheticCases > 0
       ? "Contains synthetic smoke cases; NOT the official 300-row sample_conversations.jsonl benchmark and NOT live AI accuracy."
-      : "Deterministic rule-baseline run (NOT live AI accuracy; costs are assumption-based estimates).",
+      : "Deterministic extractor run (NOT live AI accuracy; costs are assumption-based estimates).",
   ...summary,
 };
 

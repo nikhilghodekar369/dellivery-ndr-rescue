@@ -236,7 +236,7 @@ try {
     lastErrorCode: null,
   });
   assert.equal(done, true);
-  console.log("ALL 7 REAL POSTGRESQL 16 GATE 1 TESTS PASSED");
+  console.log("ALL 10 REAL POSTGRESQL 16 GATE 1 TESTS PASSED");
 } finally {
   // Clean up strictly the isolated synthetic tenant rows
   await pool.query(`DELETE FROM timeline_events WHERE tenant_id = $1`, [tenantId]).catch(() => {});
