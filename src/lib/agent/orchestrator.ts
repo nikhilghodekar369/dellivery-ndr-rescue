@@ -96,6 +96,11 @@ export interface InboundMessageInput {
   eventPayloadEncrypted?: string;
   knownCustomerNames?: string[];
   preferredLanguage?: SupportedLanguage | null;
+  /**
+   * Optional trusted city from the authenticated TMS shipment record for this
+   * conversation's AWB. Never populated from LLM output or untrusted input.
+   */
+  shipmentCity?: string | null;
   /** Optional provider ordering metadata for out-of-order detection. */
   providerTimestamp?: string | null;
   providerSequence?: number | null;
@@ -929,6 +934,7 @@ export class ConversationOrchestrator {
           reasonCode: stageA.reasonCode,
           knownCustomerNames: input.knownCustomerNames,
           preferredLanguage: input.preferredLanguage ?? null,
+          shipmentCity: input.shipmentCity ?? null,
           now,
           pendingConfirmation: pendingCtx,
         },

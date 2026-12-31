@@ -64,7 +64,7 @@ export interface EvalHandlerServices {
   tenantId: string;
   tmsApiKey: string;
   tms: Pick<TmsClient, "listAllNdrs" | "checkPincodeServiceability"> &
-    Partial<Pick<TmsClient, "getNdrByAwb">>;
+    Partial<Pick<TmsClient, "getNdrByAwb" | "getShipment">>;
   tmsWorkerClient: TmsClient;
   store: ConversationStore;
   workerId: string;
@@ -830,6 +830,35 @@ export async function handleEvalConversationMessage(
       encryptOptOutPayload: services.encryptOperationPayload,
     });
 
+    // Fetch trusted shipment city ONLY when the message appears to carry an address
+    // update (protects the ~28 req/min TMS rate budget). Fail closed to null on any
+    // error, timeout, malformed payload, or AWB mismatch.
+    let shipmentCity: string | null = null;
+    if (
+      /\b(?:address|flat|house|h\.?\s*no\.?|plot|sector|pincode|pin\s*code|pin)\b|पता|पिन\s*कोड|முகவரி|பின்\s*கோடு|பின்கோடு/i.test(
+        text
+      ) &&
+      typeof services.tms.getShipment === "function"
+    ) {
+      try {
+        const shipment = await services.tms.getShipment(pre.conv.awb);
+        const sObj =
+          shipment && typeof shipment === "object"
+            ? (shipment as { awb?: unknown; address?: { city?: unknown } })
+            : null;
+        if (
+          sObj &&
+          sObj.awb === pre.conv.awb &&
+          typeof sObj.address?.city === "string" &&
+          sObj.address.city.trim().length > 0
+        ) {
+          shipmentCity = sObj.address.city.trim();
+        }
+      } catch {
+        shipmentCity = null;
+      }
+    }
+
     const result = await orchestrator.processInboundMessage({
       tenantId,
       conversationId,
@@ -837,6 +866,7 @@ export async function handleEvalConversationMessage(
       text,
       payloadHash,
       preferredLanguage: replyLanguage,
+      shipmentCity,
       inboundMessageId,
       rawTextEncrypted: services.encryptMessageText(
         tenantId,
