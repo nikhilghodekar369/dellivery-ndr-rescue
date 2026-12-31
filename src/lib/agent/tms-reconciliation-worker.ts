@@ -847,8 +847,8 @@ export interface CausalReadBackInput {
   expectedIdempotencyKey: string;
   beforeVersion: number;
   dispatchIntentAt: string;
-  /** Optional server observation timestamp for upper-bound future clock-skew check. */
-  observedAt?: string;
+  /** Required server observation timestamp for upper-bound future clock-skew check. */
+  observedAt: string;
   /** Maximum permitted future clock skew in ms (default: 5 minutes). */
   allowedClockSkewMs?: number;
   /** Result of comparing observed shipment fields against the intended action. */
@@ -952,22 +952,28 @@ export function evaluateCausalReadBackEvidence(
       sourceVersion: versionStr,
     };
   }
-  if (input.observedAt !== undefined) {
-    const observedMs = Date.parse(input.observedAt);
-    const maxSkewMs = input.allowedClockSkewMs ?? DEFAULT_CAUSAL_CLOCK_SKEW_MS;
-    if (
-      !Number.isFinite(observedMs) ||
-      !Number.isFinite(maxSkewMs) ||
-      maxSkewMs < 0 ||
-      updatedMs > observedMs + maxSkewMs
-    ) {
-      return {
-        classification: "inconclusive",
-        evidenceCodes: ["FUTURE_TIMESTAMP_EXCEEDS_SKEW"],
-        sourceUpdatedAt: rawUpdatedAt,
-        sourceVersion: versionStr,
-      };
-    }
+  if (typeof input.observedAt !== "string" || input.observedAt.trim().length === 0) {
+    return {
+      classification: "inconclusive",
+      evidenceCodes: ["MISSING_OBSERVED_AT_TIMESTAMP"],
+      sourceUpdatedAt: rawUpdatedAt,
+      sourceVersion: versionStr,
+    };
+  }
+  const observedMs = Date.parse(input.observedAt);
+  const maxSkewMs = input.allowedClockSkewMs ?? DEFAULT_CAUSAL_CLOCK_SKEW_MS;
+  if (
+    !Number.isFinite(observedMs) ||
+    !Number.isFinite(maxSkewMs) ||
+    maxSkewMs < 0 ||
+    updatedMs > observedMs + maxSkewMs
+  ) {
+    return {
+      classification: "inconclusive",
+      evidenceCodes: ["FUTURE_TIMESTAMP_EXCEEDS_SKEW"],
+      sourceUpdatedAt: rawUpdatedAt,
+      sourceVersion: versionStr,
+    };
   }
 
   // Monotonic source_version required and must exceed pre-dispatch baseline.

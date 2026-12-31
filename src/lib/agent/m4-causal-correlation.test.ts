@@ -48,6 +48,7 @@ const BASE = {
   expectedIdempotencyKey: "op:auth:100",
   beforeVersion: 1,
   dispatchIntentAt: "2026-12-28T06:00:00.000Z",
+  observedAt: "2026-12-28T06:00:10.000Z",
   expectedStateMatched: true,
 };
 
@@ -228,5 +229,33 @@ describe("M4 Option A: forward-compatible causal correlation profile (offline on
       },
     });
     assert.equal(withinSkew.classification, "verified_applied");
+  });
+
+  it("13. fails closed when observedAt is missing, invalid, or allowedClockSkewMs is negative", () => {
+    const missingObserved = evaluateCausalReadBackEvidence({
+      ...BASE,
+      observedAt: "" as string,
+      response: {
+        awb: "AWB-100",
+        operation_id: "op-100",
+        source_version: 2,
+        source_updated_at: "2026-12-28T06:00:05.000Z",
+      },
+    });
+    assert.equal(missingObserved.classification, "inconclusive");
+    assert.ok(missingObserved.evidenceCodes.includes("MISSING_OBSERVED_AT_TIMESTAMP"));
+
+    const invalidSkew = evaluateCausalReadBackEvidence({
+      ...BASE,
+      allowedClockSkewMs: -1,
+      response: {
+        awb: "AWB-100",
+        operation_id: "op-100",
+        source_version: 2,
+        source_updated_at: "2026-12-28T06:00:05.000Z",
+      },
+    });
+    assert.equal(invalidSkew.classification, "inconclusive");
+    assert.ok(invalidSkew.evidenceCodes.includes("FUTURE_TIMESTAMP_EXCEEDS_SKEW"));
   });
 });
