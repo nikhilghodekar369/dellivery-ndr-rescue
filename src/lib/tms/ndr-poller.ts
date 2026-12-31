@@ -71,12 +71,20 @@ export interface NdrPollRunStore {
     counts: Record<NdrIngestionOutcomeKind, number>;
     lastErrorCode: string | null;
   }): Promise<boolean>;
+  /** Optional fast lease-ownership check before/during large-page processing. */
+  verifyLeaseOwnership?(params: {
+    runId: string;
+    tenantId: string;
+    workerId: string;
+    leaseToken: number;
+  }): Promise<boolean>;
 }
 
 export interface NdrPollerResult {
   status:
     | "skipped_active_lease"
     | "completed"
+    | "needs_review"
     | "paused_max_pages"
     | "lease_lost"
     | "failed";
@@ -291,6 +299,25 @@ export class PostgresNdrPollRunStore implements NdrPollRunStore {
     );
     return (res.rowCount ?? 0) === 1;
   }
+
+  async verifyLeaseOwnership(params: {
+    runId: string;
+    tenantId: string;
+    workerId: string;
+    leaseToken: number;
+  }): Promise<boolean> {
+    const res = await this.pool.query(
+      `SELECT 1 FROM ndr_poll_runs
+       WHERE id = $1
+         AND tenant_id = $2
+         AND lease_owner = $3
+         AND lease_token = $4
+         AND status = 'in_progress'
+         AND lease_expires_at > clock_timestamp()`,
+      [params.runId, params.tenantId, params.workerId, params.leaseToken]
+    );
+    return (res.rowCount ?? 0) === 1;
+  }
 }
 
 function mapPollRow(row: {
@@ -342,11 +369,14 @@ export async function runNdrPollBatch(deps: {
   perPage?: number;
   maxPages?: number;
   leaseDurationMs?: number;
+  /** Re-verify lease ownership every N ingested rows during page processing (default 10). */
+  leaseCheckEveryRows?: number;
 }): Promise<NdrPollerResult> {
   const mode = deps.mode ?? "incremental";
   const perPage = Math.max(1, Math.min(200, deps.perPage ?? 50));
   const maxPages = Math.max(1, Math.min(100, deps.maxPages ?? 10));
   const leaseDurationMs = Math.max(5_000, deps.leaseDurationMs ?? 60_000);
+  const leaseCheckEveryRows = Math.max(1, deps.leaseCheckEveryRows ?? 10);
 
   const run = await deps.runStore.acquireOrResumeRun({
     tenantId: deps.ingestion.tenantId,
@@ -379,10 +409,39 @@ export async function runNdrPollBatch(deps: {
       });
       const { rows, nextPage } = extractPageRows(resp);
 
-      for (const row of rows) {
+      const checkOwnership = async (): Promise<boolean> => {
+        if (typeof deps.runStore.verifyLeaseOwnership !== "function") return true;
+        return deps.runStore.verifyLeaseOwnership({
+          runId: run.id,
+          tenantId: run.tenantId,
+          workerId: deps.workerId,
+          leaseToken: run.leaseToken,
+        });
+      };
+
+      if (!(await checkOwnership())) {
+        return {
+          status: "lease_lost",
+          runId: run.id,
+          pagesProcessed,
+          counts,
+          lastErrorCode: "LEASE_FENCING_LOST",
+        };
+      }
+
+      for (let i = 0; i < rows.length; i++) {
+        if (i > 0 && i % leaseCheckEveryRows === 0 && !(await checkOwnership())) {
+          return {
+            status: "lease_lost",
+            runId: run.id,
+            pagesProcessed,
+            counts,
+            lastErrorCode: "LEASE_FENCING_LOST",
+          };
+        }
         const res = await ingestNdrRecord(
           { ...deps.ingestion, source: "tms_poll" },
-          row
+          rows[i]
         );
         counts[res.outcome] += 1;
       }
@@ -395,6 +454,12 @@ export async function runNdrPollBatch(deps: {
           counts.manual_investigation > 0 || counts.temporarily_failed > 0
             ? "needs_review"
             : "completed";
+        const finalErrorCode =
+          counts.temporarily_failed > 0
+            ? "PARTIAL_TEMPORARILY_FAILED"
+            : counts.manual_investigation > 0
+              ? "PARTIAL_MANUAL_INVESTIGATION"
+              : null;
         const finished = await deps.runStore.finishRun({
           runId: run.id,
           tenantId: run.tenantId,
@@ -402,12 +467,7 @@ export async function runNdrPollBatch(deps: {
           leaseToken: run.leaseToken,
           status: finalStatus,
           counts,
-          lastErrorCode:
-            counts.temporarily_failed > 0
-              ? "PARTIAL_TEMPORARILY_FAILED"
-              : counts.manual_investigation > 0
-                ? "PARTIAL_MANUAL_INVESTIGATION"
-                : null,
+          lastErrorCode: finalErrorCode,
         });
         if (!finished) {
           return {
@@ -419,11 +479,11 @@ export async function runNdrPollBatch(deps: {
           };
         }
         return {
-          status: "completed",
+          status: finalStatus,
           runId: run.id,
           pagesProcessed,
           counts,
-          lastErrorCode: null,
+          lastErrorCode: finalErrorCode,
         };
       }
 

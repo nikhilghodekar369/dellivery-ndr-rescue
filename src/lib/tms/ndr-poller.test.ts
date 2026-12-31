@@ -265,4 +265,76 @@ describe("Gate 1: Shared NDR ingestion boundary & durable poller", () => {
     assert.equal(res.lastErrorCode, "LEASE_FENCING_LOST");
     assert.equal(res.pagesProcessed, 1);
   });
+
+  it("returns needs_review when any row requires manual investigation or temporarily fails", async () => {
+    const runStore = makeInMemoryRunStore();
+    const res = await runNdrPollBatch({
+      runStore: runStore.store,
+      tms: {
+        listNdrs: async () => ({
+          data: [{ ndr_id: "N-FAIL", awb: "A-FAIL", reason_code: "ADDRESS_ISSUE" }],
+          next_page: null,
+          page: 1,
+          per_page: 50,
+          total: 1,
+        }) as never,
+      },
+      ingestion: {
+        tenantId: "t1",
+        encryptInboxPayload: (_t: string, id: string, p: string) => `enc:${id}:${p}`,
+        orchestrator: {
+          ingestNdrEvent: async () => {
+            throw new Error("transient db failure");
+          },
+        },
+      },
+      workerId: "worker-review",
+    });
+    assert.equal(res.status, "needs_review");
+    assert.equal(res.lastErrorCode, "PARTIAL_TEMPORARILY_FAILED");
+    assert.equal(runStore.getRun()?.status, "needs_review");
+  });
+
+  it("aborts mid-page immediately when verifyLeaseOwnership returns false", async () => {
+    const runStore = makeInMemoryRunStore();
+    let ingestedCount = 0;
+    let checks = 0;
+    const res = await runNdrPollBatch({
+      runStore: {
+        ...runStore.store,
+        verifyLeaseOwnership: async () => {
+          checks += 1;
+          return checks <= 1; // valid before row 0, lost before row 1
+        },
+      },
+      tms: {
+        listNdrs: async () => ({
+          data: [
+            { ndr_id: "N-1", awb: "A-1", reason_code: "ADDRESS_ISSUE" },
+            { ndr_id: "N-2", awb: "A-2", reason_code: "ADDRESS_ISSUE" },
+            { ndr_id: "N-3", awb: "A-3", reason_code: "ADDRESS_ISSUE" },
+          ],
+          next_page: null,
+          page: 1,
+          per_page: 50,
+          total: 3,
+        }) as never,
+      },
+      ingestion: {
+        tenantId: "t1",
+        encryptInboxPayload: (_t: string, id: string, p: string) => `enc:${id}:${p}`,
+        orchestrator: {
+          ingestNdrEvent: async () => {
+            ingestedCount += 1;
+            return { deduplicated: false, conversationId: `c-${ingestedCount}`, state: "CONTACT_PENDING" as const };
+          },
+        },
+      },
+      workerId: "worker-mid",
+      leaseCheckEveryRows: 1,
+    });
+    assert.equal(res.status, "lease_lost");
+    assert.equal(res.lastErrorCode, "LEASE_FENCING_LOST");
+    assert.equal(ingestedCount, 1);
+  });
 });

@@ -130,7 +130,7 @@ try {
   const ing2 = await ingestNdrRecord({ tenantId, source: "tms_poll", orchestrator, encryptInboxPayload }, ndrEvent);
   assert.equal(ing2.outcome, "already_ingested");
   assert.equal(ing2.conversationId, ing1.conversationId);
-  console.log("PASS 5: Crash-before-checkpoint recovery deduplicated cleanly");
+  console.log("PASS 5: Simulated re-ingestion after interruption deduplicated cleanly");
 
   // 6. Cross-source duplicate (tms_poll -> tms_webhook) deduplicates to the exact same conversation
   const ingWh = await ingestNdrRecord({ tenantId, source: "tms_webhook", orchestrator, encryptInboxPayload }, ndrEvent);
@@ -166,7 +166,18 @@ try {
   const finalRow = await pool.query(`SELECT next_page, pages_completed FROM ndr_poll_runs WHERE id = $1`, [run2.id]);
   assert.equal(Number(finalRow.rows[0].next_page), 3);
   assert.equal(Number(finalRow.rows[0].pages_completed), 2);
-  console.log("PASS 7: Concurrent stale progress update blocked; next_page=3 preserved");
+  console.log("PASS 7: Sequential active-then-stale progress update blocked; next_page=3 preserved");
+
+  // Extra check: verifyLeaseOwnership matches active token=2 and rejects stale token=1
+  assert.equal(
+    await runStore.verifyLeaseOwnership({ runId: run2.id, tenantId, workerId: run2.leaseOwner, leaseToken: 2 }),
+    true
+  );
+  assert.equal(
+    await runStore.verifyLeaseOwnership({ runId: run1.id, tenantId, workerId: run1.leaseOwner, leaseToken: 1 }),
+    false
+  );
+  console.log("PASS 8: verifyLeaseOwnership accepts token=2 and rejects stale token=1");
 
   const done = await runStore.finishRun({
     runId: run2.id,
