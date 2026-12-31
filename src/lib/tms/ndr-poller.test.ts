@@ -121,6 +121,16 @@ function makeInMemoryRunStore() {
         run.leaseExpiresAt = null;
         return true;
       },
+      verifyLeaseOwnership: async (p: {
+        workerId: string;
+        leaseToken: number;
+      }) =>
+        Boolean(
+          run &&
+            run.status === "in_progress" &&
+            run.leaseOwner === p.workerId &&
+            run.leaseToken === p.leaseToken
+        ),
     },
   };
 }
@@ -336,5 +346,30 @@ describe("Gate 1: Shared NDR ingestion boundary & durable poller", () => {
     assert.equal(res.status, "lease_lost");
     assert.equal(res.lastErrorCode, "LEASE_FENCING_LOST");
     assert.equal(ingestedCount, 1);
+  });
+
+  it("returns lease_lost instead of failed when exception-path finishRun loses ownership", async () => {
+    const runStore = makeInMemoryRunStore();
+    const res = await runNdrPollBatch({
+      runStore: {
+        ...runStore.store,
+        finishRun: async () => false,
+      },
+      tms: {
+        listNdrs: async () => {
+          throw new Error("simulated network failure");
+        },
+      },
+      ingestion: {
+        tenantId: "t1",
+        encryptInboxPayload: (_t: string, id: string, p: string) => `enc:${id}:${p}`,
+        orchestrator: {
+          ingestNdrEvent: async () => ({ deduplicated: false, conversationId: "c-1", state: "CONTACT_PENDING" as const }),
+        },
+      },
+      workerId: "worker-exc",
+    });
+    assert.equal(res.status, "lease_lost");
+    assert.equal(res.lastErrorCode, "LEASE_FENCING_LOST");
   });
 });

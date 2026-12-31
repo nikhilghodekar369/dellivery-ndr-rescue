@@ -71,8 +71,8 @@ export interface NdrPollRunStore {
     counts: Record<NdrIngestionOutcomeKind, number>;
     lastErrorCode: string | null;
   }): Promise<boolean>;
-  /** Optional fast lease-ownership check before/during large-page processing. */
-  verifyLeaseOwnership?(params: {
+  /** Fast lease-ownership check before/during large-page processing (mandatory). */
+  verifyLeaseOwnership(params: {
     runId: string;
     tenantId: string;
     workerId: string;
@@ -249,7 +249,8 @@ export class PostgresNdrPollRunStore implements NdrPollRunStore {
          AND tenant_id = $2
          AND lease_owner = $3
          AND lease_token = $4
-         AND status = 'in_progress'`,
+         AND status = 'in_progress'
+         AND lease_expires_at > clock_timestamp()`,
       [
         params.runId,
         params.tenantId,
@@ -286,7 +287,8 @@ export class PostgresNdrPollRunStore implements NdrPollRunStore {
          AND tenant_id = $2
          AND lease_owner = $3
          AND lease_token = $4
-         AND status = 'in_progress'`,
+         AND status = 'in_progress'
+         AND lease_expires_at > clock_timestamp()`,
       [
         params.runId,
         params.tenantId,
@@ -409,15 +411,13 @@ export async function runNdrPollBatch(deps: {
       });
       const { rows, nextPage } = extractPageRows(resp);
 
-      const checkOwnership = async (): Promise<boolean> => {
-        if (typeof deps.runStore.verifyLeaseOwnership !== "function") return true;
-        return deps.runStore.verifyLeaseOwnership({
+      const checkOwnership = (): Promise<boolean> =>
+        deps.runStore.verifyLeaseOwnership({
           runId: run.id,
           tenantId: run.tenantId,
           workerId: deps.workerId,
           leaseToken: run.leaseToken,
         });
-      };
 
       if (!(await checkOwnership())) {
         return {
@@ -522,7 +522,7 @@ export async function runNdrPollBatch(deps: {
       err instanceof Error && err.name === "TmsApiError"
         ? "TMS_POLL_HTTP_ERROR"
         : "TMS_POLL_UNEXPECTED_ERROR";
-    await deps.runStore.finishRun({
+    const finished = await deps.runStore.finishRun({
       runId: run.id,
       tenantId: run.tenantId,
       workerId: deps.workerId,
@@ -531,6 +531,15 @@ export async function runNdrPollBatch(deps: {
       counts,
       lastErrorCode: code,
     });
+    if (!finished) {
+      return {
+        status: "lease_lost",
+        runId: run.id,
+        pagesProcessed,
+        counts,
+        lastErrorCode: "LEASE_FENCING_LOST",
+      };
+    }
     return {
       status: "failed",
       runId: run.id,
