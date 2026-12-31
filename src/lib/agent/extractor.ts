@@ -382,6 +382,45 @@ export class OpenAiCompatibleProvider implements LlmProvider {
 }
 
 /**
+ * Shared language detector used by both deterministic extraction and eval replies.
+ */
+export function detectLanguageFromText(
+  text: string,
+  fallback: SupportedLanguage = "en"
+): SupportedLanguage {
+  if (/[\u0900-\u097F]/.test(text)) return "hi";
+  if (/[\u0B80-\u0BFF]/.test(text)) return "ta";
+  if (
+    /\b(?:kal|aaj|parso|subah|dopahar|shaam|nahi|nahin|chahiye|bhej|kar|karo|mera|mujhe|bhai|haan|ji|hai|tha|galat|ghar|paas|kya|kyun|tum|bekaar|pagal|dimaag|toh|lunga|batao|accha|phir|sahi|kuch)\b/i.test(
+      text
+    )
+  ) {
+    return "hinglish";
+  }
+  return fallback;
+}
+
+/**
+ * Detects malformed 4/5/7/8-digit pincodes ONLY inside an explicit pincode keyword
+ * or trailing an address clause (never arbitrary numbers in unrelated text).
+ */
+export function extractMalformedPincodeCandidate(message: string): string | null {
+  const kwMatch =
+    /\b(?:pin\s*code|pincode|pin)\s*[:=-]?\s*(\d{4,5}|\d{7,8})\b/i.exec(message) ??
+    /(?:पिन\s*कोड|பின்\s*கோடு|பின்கோடு)\s*[:=-]?\s*(\d{4,5}|\d{7,8})\b/i.exec(message);
+  if (kwMatch) return kwMatch[1];
+
+  const hasAddressContext =
+    Boolean(LINE1_RE.exec(message) || LANDMARK_RE.exec(message) || SUFFIX_LANDMARK_RE.exec(message)) ||
+    /\b(?:address|flat|house|h\.?\s*no\.?|plot|sector|landmark)\b/i.test(message);
+  if (hasAddressContext) {
+    const trailingMatch = /(?:,\s*|\s+)(\d{5}|\d{7,8})\s*[.!]?$/.exec(message.trim());
+    if (trailingMatch) return trailingMatch[1];
+  }
+  return null;
+}
+
+/**
  * Conservative, pure deterministic extraction fallback used when a configured
  * LLM provider experiences a temporary outage (e.g. HTTP 503 / 429 / timeout).
  *
@@ -421,18 +460,7 @@ export function deterministicExtractJson(
     maskedMessage = "";
   }
 
-  let language: SupportedLanguage = preferredLang ?? "en";
-  if (/[\u0900-\u097F]/.test(maskedMessage)) {
-    language = "hi";
-  } else if (/[\u0B80-\u0BFF]/.test(maskedMessage)) {
-    language = "ta";
-  } else if (
-    /\b(?:kal|aaj|parso|subah|dopahar|shaam|nahi|nahin|chahiye|bhej|kar|karo|mera|mujhe|bhai|haan|ji|hai|tha|galat|ghar|paas|kya|kyun|tum|bekaar|pagal|dimaag|toh|lunga|batao|accha|phir|sahi|kuch)\b/i.test(
-      maskedMessage
-    )
-  ) {
-    language = "hinglish";
-  }
+  const language = detectLanguageFromText(maskedMessage, preferredLang ?? "en");
 
   let intent: RawLlmOutput["intent"] = "unclear";
   let intentConfidence = 0.4;

@@ -38,7 +38,11 @@ const SRC_ROOT = path.resolve(process.cwd(), "src");
 const { handleEvalConversationMessage } = await import("./handlers");
 const { InMemoryConversationStore } = await import("../agent/store.memory");
 const { InMemoryBrandConfigStore } = await import("../agent/brand-config");
-const { deterministicExtractJson } = await import("../agent/extractor");
+const {
+  detectLanguageFromText,
+  deterministicExtractJson,
+  extractMalformedPincodeCandidate,
+} = await import("../agent/extractor");
 const { validatePincodeFormat } = await import("../agent/rules");
 const { canAiRespond, transitionConversation } = await import("../agent/state-machine");
 
@@ -245,10 +249,7 @@ describe("Wave 1 — non-operation schema & multilingual response contract", () 
       {
         id: "cp-hinglish",
         text: "Pagal ho kya, baar baar message kyun",
-        // NOTE: handlers.ts detectTurnLanguage() has a narrower Hinglish token
-        // list than extractor.ts, so this falls back to English replyText while
-        // still closing politely (documented Wave 1 defect #1).
-        expectedSubstring: "ended automated replies",
+        expectedSubstring: "automated messages band kar diye",
         expectClosed: true,
       },
       {
@@ -273,9 +274,7 @@ describe("Wave 1 — non-operation schema & multilingual response contract", () 
       {
         id: "np-hinglish",
         text: "Discount do toh le lunga",
-        // Same Wave 1 defect #1: detectTurnLanguage() lacks "toh"/"lunga",
-        // falling back to English replyText while still refusing any promise.
-        expectedSubstring: "cannot offer or promise a refund, discount",
+        expectedSubstring: "promise nahi kar sakte",
         expectClosed: false,
       },
       {
@@ -372,7 +371,7 @@ describe("Wave 1 — all 5 TMS actions, confirmation gates, safety invariants, a
       "Address galat hai. Flat 12, Green Park, near Metro, pincode 110001",
       "m1"
     );
-    assert.ok(bt1.replyText.includes("not currently serviceable"));
+    assert.ok(bt1.replyText.includes("serviceable nahi hai"));
     assert.equal(bt1.activeConf, null);
     assert.equal(bad.dispatchCalls.length, 0);
 
@@ -409,8 +408,8 @@ describe("Wave 1 — all 5 TMS actions, confirmation gates, safety invariants, a
     );
     assert.equal(ct1.activeConf?.entities.city, "Pune");
 
-    // Documented limitation: when customer omits city in a cross-city move,
-    // extractor falls back to trusted TMS shipmentCity ("Mumbai").
+    // Documented limitation: without authoritative city data from TMS pincode
+    // lookup (or a hardcoded prefix map), omitted city falls back to shipmentCity.
     const crossOmitted = makeHarness({
       id: "cross-city-omitted",
       reasonCode: "ADDRESS_ISSUE",
@@ -550,5 +549,68 @@ describe("Wave 1 — all 5 TMS actions, confirmation gates, safety invariants, a
     assert.equal(h.dispatchCalls.length, 0);
     assert.equal(t2.activeConf?.action, "reattempt");
     assert.equal(t2.ops.length, 0);
+  });
+
+  it("extractMalformedPincodeCandidate handles invalid pins without rejecting ordinary numbers", () => {
+    assert.equal(extractMalformedPincodeCandidate("pin 4000"), "4000");
+    assert.equal(extractMalformedPincodeCandidate("pincode 41102"), "41102");
+    assert.equal(extractMalformedPincodeCandidate("pincode 4110212"), "4110212");
+    assert.equal(extractMalformedPincodeCandidate("pincode 41102123"), "41102123");
+    assert.equal(
+      extractMalformedPincodeCandidate(
+        "House no is missing. Flat 302, Shanti Apartments, Sector 21, landmark Government school, 40002"
+      ),
+      "40002"
+    );
+    assert.equal(extractMalformedPincodeCandidate("पिनकोड 80001"), "80001");
+    assert.equal(extractMalformedPincodeCandidate("பின்கோடு 64101"), "64101");
+    // Negative controls: valid pins, house/flat numbers, unrelated numbers
+    assert.equal(extractMalformedPincodeCandidate("Flat 302, House 14, Sector 21"), null);
+    assert.equal(extractMalformedPincodeCandidate("pincode 560038"), null);
+    assert.equal(extractMalformedPincodeCandidate("Please call me around 12345"), null);
+  });
+
+  it("detectLanguageFromText does not misclassify ordinary English as Hinglish", () => {
+    assert.equal(detectLanguageFromText("Please deliver tomorrow morning.", "en"), "en");
+    assert.equal(detectLanguageFromText("The address is wrong, please update it.", "en"), "en");
+    assert.equal(detectLanguageFromText("Pagal ho kya, baar baar message kyun", "en"), "hinglish");
+    assert.equal(detectLanguageFromText("अब नहीं चाहिए, वापस ले जाइए।", "en"), "hi");
+    assert.equal(detectLanguageFromText("இனி வேண்டாம், திருப்பி அனுப்புங்கள்.", "en"), "ta");
+  });
+
+  it("handler rejects malformed PIN both when extracted as 41102 and when only in message text", async () => {
+    const h = makeHarness({
+      id: "malformed-pin-handler",
+      reasonCode: "ADDRESS_ISSUE",
+      shipmentCity: "Pune",
+    });
+    await h.init();
+    const res = await h.sendTurn(
+      "Address galat hai. Flat 12, Green Park, near SBI ATM, pincode 41102",
+      "m1"
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.activeConf, null);
+    assert.equal(h.dispatchCalls.length, 0);
+    assert.ok(
+      res.replyText.includes("invalid"),
+      `Expected invalid pincode reply, got: ${res.replyText}`
+    );
+
+    // Valid 6-digit PIN continues through serviceability and confirmation workflow
+    const good = makeHarness({
+      id: "valid-pin-handler",
+      reasonCode: "ADDRESS_ISSUE",
+      shipmentCity: "Bengaluru",
+      serviceablePins: { "560038": true },
+    });
+    await good.init();
+    const okRes = await good.sendTurn(
+      "The address is wrong. It is Flat 302, Shanti Apartments, Sector 21, near SBI ATM, pincode 560038",
+      "m1"
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.activeConf?.action, "address_update");
+    assert.equal(okRes.activeConf?.entities.pincode, "560038");
   });
 });

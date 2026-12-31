@@ -42,7 +42,9 @@ import {
   type BrandTone,
 } from "../agent/brand-config";
 import {
+  detectLanguageFromText,
   deterministicExtractJson,
+  extractMalformedPincodeCandidate,
   OpenAiCompatibleProvider,
   type LlmProvider,
   type ConfirmableActionType,
@@ -174,16 +176,7 @@ function detectTurnLanguage(
   text: string,
   persisted: SupportedLanguage
 ): SupportedLanguage {
-  if (/[\u0B80-\u0BFF]/.test(text)) return "ta";
-  if (/[\u0900-\u097F]/.test(text)) return "hi";
-  if (
-    /\b(?:kal|aaj|parso|subah|dopahar|shaam|nahi|nahin|chahiye|bhej|kar|mera|mujhe|bhai|haan|ji)\b/i.test(
-      text
-    )
-  ) {
-    return "hinglish";
-  }
-  return persisted;
+  return detectLanguageFromText(text, persisted);
 }
 
 function localizeEvalReply(
@@ -1143,7 +1136,21 @@ export async function handleEvalConversationMessage(
             entities.city?.trim() &&
             entities.pincode?.trim()
         );
-        if (!hasAllFields) {
+        const extractedPin = entities.pincode?.trim() ?? "";
+        const invalidExtractedPin =
+          extractedPin.length > 0 &&
+          !validatePincodeFormat(extractedPin, nowFn()).valid
+            ? extractedPin
+            : null;
+        const malformedPin =
+          invalidExtractedPin ??
+          (!extractedPin ? extractMalformedPincodeCandidate(text) : null);
+        if (malformedPin) {
+          replyText = localizeEvalReply(replyLanguage, "address_invalid_pin", {
+            awb: pre.conv.awb,
+            pincode: malformedPin,
+          });
+        } else if (!hasAllFields) {
           replyText = localizeEvalReply(replyLanguage, "address_missing", {
             awb: pre.conv.awb,
           });
@@ -1342,9 +1349,27 @@ export async function handleEvalConversationMessage(
       replyText = localizeEvalReply(replyLanguage, "no_promise", {
         awb: pre.conv.awb,
       });
-    } else if (result.proposedAction === "redirect") {
+    } else if (
+      result.proposedAction === "redirect"
+    ) {
       replyText = localizeEvalReply(replyLanguage, "redirect", {
         awb: pre.conv.awb,
+      });
+    } else if (
+      (() => {
+        const ep = result.entities?.pincode?.trim() ?? "";
+        if (ep.length > 0 && !validatePincodeFormat(ep, nowFn()).valid) return true;
+        return !ep && Boolean(extractMalformedPincodeCandidate(text));
+      })()
+    ) {
+      const ep = result.entities?.pincode?.trim() ?? "";
+      const badPin =
+        ep.length > 0 && !validatePincodeFormat(ep, nowFn()).valid
+          ? ep
+          : extractMalformedPincodeCandidate(text);
+      replyText = localizeEvalReply(replyLanguage, "address_invalid_pin", {
+        awb: pre.conv.awb,
+        pincode: badPin,
       });
     } else if (result.needsLanguageChoice) {
       replyText =
