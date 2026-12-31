@@ -50,7 +50,7 @@ export interface NdrPollRunStore {
     perPage: number;
     leaseDurationMs: number;
   }): Promise<NdrPollRunRecord | null>;
-  /** Returns true ONLY if (id, tenant_id, lease_owner, lease_token, status='in_progress') matched (rowCount === 1). */
+  /** Returns true ONLY if (id, tenant_id, lease_owner, lease_token, status='in_progress', unexpired lease) matched (rowCount === 1). */
   recordPageProgress(params: {
     runId: string;
     tenantId: string;
@@ -61,7 +61,7 @@ export interface NdrPollRunStore {
     counts: Record<NdrIngestionOutcomeKind, number>;
     leaseDurationMs: number;
   }): Promise<boolean>;
-  /** Returns true ONLY if (id, tenant_id, lease_owner, lease_token, status='in_progress') matched (rowCount === 1). */
+  /** Returns true ONLY if (id, tenant_id, lease_owner, lease_token, status='in_progress', unexpired lease) matched (rowCount === 1). */
   finishRun(params: {
     runId: string;
     tenantId: string;

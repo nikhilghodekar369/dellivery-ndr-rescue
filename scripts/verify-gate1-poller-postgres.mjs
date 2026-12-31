@@ -179,6 +179,53 @@ try {
   );
   console.log("PASS 8: verifyLeaseOwnership accepts token=2 and rejects stale token=1");
 
+  // 9 & 10. Expired lease WITHOUT reclaim (same owner & active token=2) must be rejected by both writes
+  await pool.query(
+    `UPDATE ndr_poll_runs SET lease_expires_at = clock_timestamp() - interval '10 seconds' WHERE id = $1`,
+    [run2.id]
+  );
+  const expProg = await runStore.recordPageProgress({
+    runId: run2.id,
+    tenantId,
+    workerId: run2.leaseOwner,
+    leaseToken: 2,
+    nextPage: 99,
+    pagesCompleted: 99,
+    counts: emptyPollCounts(),
+    leaseDurationMs: 30_000,
+  });
+  assert.equal(expProg, false);
+  const rowAfterExpProg = await pool.query(
+    `SELECT next_page, pages_completed, status FROM ndr_poll_runs WHERE id = $1`,
+    [run2.id]
+  );
+  assert.equal(Number(rowAfterExpProg.rows[0].next_page), 3);
+  assert.equal(Number(rowAfterExpProg.rows[0].pages_completed), 2);
+  console.log("PASS 9: Expired lease (no reclaim, same owner & token=2) rejected by recordPageProgress");
+
+  const expFin = await runStore.finishRun({
+    runId: run2.id,
+    tenantId,
+    workerId: run2.leaseOwner,
+    leaseToken: 2,
+    status: "completed",
+    counts: emptyPollCounts(),
+    lastErrorCode: null,
+  });
+  assert.equal(expFin, false);
+  const rowAfterExpFin = await pool.query(
+    `SELECT status FROM ndr_poll_runs WHERE id = $1`,
+    [run2.id]
+  );
+  assert.equal(rowAfterExpFin.rows[0].status, "in_progress");
+  console.log("PASS 10: Expired lease (no reclaim, same owner & token=2) rejected by finishRun");
+
+  // Restore active expiry before final clean completion
+  await pool.query(
+    `UPDATE ndr_poll_runs SET lease_expires_at = clock_timestamp() + interval '30 seconds' WHERE id = $1`,
+    [run2.id]
+  );
+
   const done = await runStore.finishRun({
     runId: run2.id,
     tenantId,
