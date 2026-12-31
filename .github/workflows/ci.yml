@@ -31,7 +31,7 @@ jobs:
         run: find src -name '*.test.ts' -print0 | sort -z | xargs -0 node --test
 
       - name: TypeScript typecheck
-        run: npx tsc --noEmit
+        run: npx next typegen && npx tsc --noEmit
 
       - name: Scoped ESLint
         run: npx eslint src/lib/agent/extractor.ts src/lib/eval/handlers.ts src/lib/eval/handler-path-wave1.test.ts
