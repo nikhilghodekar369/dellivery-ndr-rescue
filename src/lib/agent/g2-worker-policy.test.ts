@@ -37,10 +37,11 @@ const SRC_ROOT = path.resolve(process.cwd(), "src");
 
 const { InMemoryConversationStore } = await import("./store.memory");
 const { InMemoryBrandConfigStore } = await import("./brand-config");
+const { ConversationOrchestrator } = await import("./orchestrator");
 const { prepareAuthorizedOperation } = await import("./action-preparation");
 const { runSingleTmsExecutionStep } = await import("./tms-execution-worker");
-const { TmsClient } = await import("../tms/client");
 const { CANONICAL_SCHEMA_VERSION, canonicalizeJson, sha256Hex } = await import("./action-preparation");
+import type { TmsClient } from "../tms/client";
 
 const NOW = new Date("2026-12-28T06:00:00Z");
 const EXPIRES = "2026-12-28T12:00:00Z";
@@ -68,7 +69,7 @@ function makeTmsClient() {
       calls.push(`opt_out:${awb}`);
       return { ok: true };
     },
-  } as unknown as InstanceType<typeof TmsClient>;
+  } as unknown as TmsClient;
   return { client, calls };
 }
 
@@ -286,5 +287,71 @@ describe("G2 TX2 brand policy defense-in-depth in tms-execution-worker", () => {
     );
     assert.equal(resT2.outcome, "dispatched_awaiting_verification");
     assert.equal(fakeT2.calls.length, 1);
+  });
+
+  it("always permits opt_out (STOP) even when brand allowedActions is empty", async () => {
+    const store = new InMemoryConversationStore({ now: () => NOW });
+    const brandConfigStore = new InMemoryBrandConfigStore();
+    await brandConfigStore.upsertBrandConfig({
+      tenantId: "t1",
+      brandId: "brand-strict",
+      supportedLanguages: ["en"],
+      defaultLanguage: "en",
+      tone: "concise",
+      allowedActions: [],
+    });
+
+    const convId = "c-optout-strict";
+    await store.withTransaction(async (tx) => {
+      await tx.createConversation({
+        id: convId,
+        tenant_id: "t1",
+        ndr_id: "NDR-optout-strict",
+        awb: "AWB-optout-strict",
+        brand_id: "brand-strict",
+        reason_code: "CUSTOMER_NOT_REACHABLE",
+        state: "AWAITING_CUSTOMER",
+        reminder_count: 0,
+        reminder_status: "none",
+        ai_paused: false,
+      });
+    });
+
+    const orch = new ConversationOrchestrator({
+      store,
+      llm: {
+        async completeJson() {
+          throw new Error("LLM must not be called on deterministic STOP");
+        },
+      },
+      encryptOptOutPayload: (_t, _id, p) => `enc::${p}`,
+      now: () => NOW,
+    });
+    const stopRes = await orch.processInboundMessage({
+      tenantId: "t1",
+      conversationId: convId,
+      providerMessageId: "pm-optout-strict",
+      text: "STOP",
+      payloadHash: sha256Hex("STOP"),
+      rawTextEncrypted: "enc::STOP",
+    });
+    assert.equal(stopRes.optedOut, true);
+    assert.ok(stopRes.optOutOperationId);
+
+    const fake = makeTmsClient();
+    const res = await runSingleTmsExecutionStep(
+      {
+        store,
+        tmsClient: fake.client,
+        brandConfigStore,
+        decryptPayload: (s) => s.replace(/^enc::/, ""),
+        workerId: "w1",
+        leaseDurationMs: 10_000,
+        now: () => NOW,
+      },
+      { tenantId: "t1", targetOperationId: stopRes.optOutOperationId }
+    );
+    assert.equal(res.outcome, "dispatched_awaiting_verification");
+    assert.equal(fake.calls.length, 1);
   });
 });

@@ -219,6 +219,59 @@ export class PostgresBrandConfigStore implements BrandConfigStore {
     });
   }
 
+  /**
+   * Transaction-safe brand policy lookup for use inside an active DB transaction.
+   * Acquires a transaction-scoped advisory lock for `(tenantId, brandId)` so
+   * even missing-row/default-policy reads serialize against concurrent first-time
+   * `upsertBrandConfig()` calls, then executes `SELECT ... FOR SHARE` on the
+   * caller's transaction client.
+   */
+  async getBrandConfigLocked(
+    client: Pick<Pool, "query">,
+    tenantId: string,
+    brandId: string
+  ): Promise<BrandConfig> {
+    await client.query(
+      `SELECT pg_advisory_xact_lock(hashtext('brand_config'), hashtext($1 || ':' || $2))`,
+      [tenantId, brandId]
+    );
+    const res = await client.query<{
+      tenant_id: string;
+      brand_id: string;
+      display_name: string | null;
+      supported_languages: unknown;
+      default_language: string;
+      tone: string;
+      allowed_actions: unknown;
+      reminder_enabled: boolean;
+      allow_discounts: boolean;
+      allow_refunds: boolean;
+      allow_free_delivery: boolean;
+    }>(
+      `SELECT tenant_id, brand_id, display_name, supported_languages, default_language,
+              tone, allowed_actions, reminder_enabled, allow_discounts, allow_refunds, allow_free_delivery
+       FROM brand_configs
+       WHERE tenant_id = $1 AND brand_id = $2
+       FOR SHARE`,
+      [tenantId, brandId]
+    );
+    const row = res.rows[0];
+    if (!row) return getDefaultBrandConfig(tenantId, brandId);
+    return validateBrandConfig({
+      tenantId: row.tenant_id,
+      brandId: row.brand_id,
+      displayName: row.display_name,
+      supportedLanguages: row.supported_languages,
+      defaultLanguage: row.default_language,
+      tone: row.tone,
+      allowedActions: row.allowed_actions,
+      reminderEnabled: row.reminder_enabled,
+      allowDiscounts: row.allow_discounts,
+      allowRefunds: row.allow_refunds,
+      allowFreeDelivery: row.allow_free_delivery,
+    });
+  }
+
   async upsertBrandConfig(raw: unknown): Promise<BrandConfig> {
     const cfg = validateBrandConfig(raw);
     const res = await this.pool.query(
