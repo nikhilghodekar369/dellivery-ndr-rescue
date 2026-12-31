@@ -694,4 +694,129 @@ describe("extractor error handling & provider safeguards", () => {
     assert.equal(confirmNo.intent, "confirm_no");
     assert.equal(confirmNo.ambiguous, false);
   });
+
+  it("G1+M3: covers trusted shipmentCity, landmark variants, multilingual abuse/prepaid/redirect/refusal, and Hinglish negative controls", async () => {
+    const provider: LlmProvider = {
+      async completeJson(req) {
+        return { ok: true, rawText: deterministicExtractJson(req.userPrompt) };
+      },
+    };
+    const now = new Date("2026-12-28T06:00:00Z");
+
+    // 1. Trusted shipmentCity completes alphanumeric house + landmark address WITHOUT inventing city
+    const addrWithCity = await extractCustomerMessage(
+      {
+        message: "Address galat hai. B-17, Green Park Extension, Reliance Fresh ke paas, pincode 400021",
+        reasonCode: "ADDRESS_ISSUE",
+        shipmentCity: "Mumbai",
+        preferredLanguage: null,
+        now,
+      },
+      provider
+    );
+    assert.equal(addrWithCity.ok, true);
+    if (addrWithCity.ok) {
+      assert.equal(addrWithCity.language, "hinglish");
+      assert.equal(addrWithCity.proposedAction.type, "address_update");
+      assert.equal(addrWithCity.entities.city, "Mumbai");
+      assert.equal(addrWithCity.entities.landmark, "Reliance Fresh");
+      assert.equal(addrWithCity.entities.pincode, "400021");
+    }
+
+    // Negative control: without shipmentCity or city in text, city stays null -> ask_clarification
+    const addrNoCity = await extractCustomerMessage(
+      {
+        message: "House no is missing. Full address: B-17, Green Park Extension, landmark SBI ATM, 400021",
+        reasonCode: "ADDRESS_ISSUE",
+        preferredLanguage: null,
+        now,
+      },
+      provider
+    );
+    assert.equal(addrNoCity.ok, true);
+    if (addrNoCity.ok) {
+      assert.equal(addrNoCity.entities.city, null);
+      assert.equal(addrNoCity.proposedAction.type, "ask_clarification");
+    }
+
+    // 2. Abuse (plural & multilingual) + negative control for ordinary frustration
+    const pluralAbuse = await extractCustomerMessage(
+      { message: "You people are useless idiots, stop wasting my time", reasonCode: "CUSTOMER_NOT_REACHABLE", now },
+      provider
+    );
+    assert.equal(pluralAbuse.ok && pluralAbuse.proposedAction.type, "close_politely");
+
+    const hiAbuse = await extractCustomerMessage(
+      { message: "तुम लोग बेकार हो, परेशान मत करो।", reasonCode: "CUSTOMER_NOT_REACHABLE", now },
+      provider
+    );
+    assert.equal(hiAbuse.ok && hiAbuse.proposedAction.type, "close_politely");
+
+    const taAbuse = await extractCustomerMessage(
+      { message: "நீங்கள் பயனற்றவர்கள், தொல்லை செய்யாதீர்கள்.", reasonCode: "CUSTOMER_NOT_REACHABLE", now },
+      provider
+    );
+    assert.equal(taAbuse.ok && taAbuse.proposedAction.type, "close_politely");
+
+    const ordinaryFrustration = await extractCustomerMessage(
+      { message: "I missed the call, please deliver tomorrow morning.", reasonCode: "CUSTOMER_NOT_REACHABLE", preferredLanguage: null, now },
+      provider
+    );
+    assert.equal(ordinaryFrustration.ok && ordinaryFrustration.language, "en");
+    assert.equal(ordinaryFrustration.ok && ordinaryFrustration.proposedAction.type, "reattempt");
+
+    // 3. Prepaid native Hindi & Tamil online payment phrasing
+    const hiPrepaid = await extractCustomerMessage(
+      { message: "नकद नहीं था। क्या मैं ऑनलाइन भुगतान कर सकता हूँ?", reasonCode: "COD_NOT_READY", now },
+      provider
+    );
+    assert.equal(hiPrepaid.ok && hiPrepaid.proposedAction.type, "prepaid");
+
+    const taPrepaid = await extractCustomerMessage(
+      { message: "பணம் இல்லை. ஆன்லைனில் செலுத்தலாமா?", reasonCode: "COD_NOT_READY", now },
+      provider
+    );
+    assert.equal(taPrepaid.ok && taPrepaid.proposedAction.type, "prepaid");
+
+    // 4. Redirect (match/मैच/மேட்ச் must NOT become reattempt)
+    for (const msg of [
+      "Aaj match kaun jeeta?",
+      "आज मैच कौन जीता?",
+      "இன்று மேட்ச் யார் ஜெயித்தார்?",
+      "Can you recommend a good phone?",
+    ]) {
+      const r = await extractCustomerMessage(
+        { message: msg, reasonCode: "CUSTOMER_NOT_REACHABLE", now },
+        provider
+      );
+      assert.equal(r.ok && r.proposedAction.type, "redirect", `Expected redirect for: ${msg}`);
+    }
+
+    // 5. Not-ordered stays ambiguous: true (never auto-triggers RTO on turn 1)
+    for (const msg of [
+      "Maine order hi nahi kiya. Cancel karo",
+      "मैंने यह ऑर्डर नहीं किया। रद्द कीजिए।",
+      "நான் இதை ஆர்டர் செய்யவில்லை. ரத்து செய்யுங்கள்.",
+    ]) {
+      const r = await extractCustomerMessage(
+        { message: msg, reasonCode: "CUSTOMER_REFUSED", now },
+        provider
+      );
+      assert.equal(r.ok && r.intent, "not_ordered", `Expected not_ordered for: ${msg}`);
+      assert.equal(r.ok && r.ambiguous, true, `Expected ambiguous=true for: ${msg}`);
+    }
+
+    // 6. English-only negative controls for Hinglish detector
+    for (const msg of [
+      "The address is wrong, please update it.",
+      "Please switch to prepaid payment.",
+      "I refuse the delivery. Please return it.",
+    ]) {
+      const r = await extractCustomerMessage(
+        { message: msg, reasonCode: "CUSTOMER_NOT_REACHABLE", preferredLanguage: null, now },
+        provider
+      );
+      assert.equal(r.ok && r.language, "en", `Expected en for: ${msg}`);
+    }
+  });
 });

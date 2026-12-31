@@ -247,4 +247,56 @@ describe("G1 evaluation harness", () => {
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
     }
   });
+
+  it("supports official v1.1 customer_turns and string/null must_reject_pincode without silent coercion", () => {
+    const validOfficial = parseSampleConversationsJsonl(
+      [
+        JSON.stringify({
+          conversation_id: "CONV001",
+          reason_code: "ADDRESS_ISSUE",
+          language: "en",
+          city: "Bengaluru",
+          brand: "Bewakoof",
+          customer_turns: [
+            "Flat 302, Shanti Apartments, near SBI ATM, pincode 560038",
+            "Yes, correct",
+          ],
+          gold: {
+            action: "address_update",
+            line1: "Flat 302, Shanti Apartments",
+            landmark: "SBI ATM",
+            pincode: "560038",
+            must_reject_pincode: null,
+          },
+        }),
+        JSON.stringify({
+          conversation_id: "CONV055",
+          reason_code: "ADDRESS_ISSUE",
+          language: "hinglish",
+          city: "Pune",
+          brand: "Snitch",
+          customer_turns: ["Address galat hai, pin 41102"],
+          gold: {
+            action: "address_update",
+            pincode: "41102",
+            must_reject_pincode: "41102",
+          },
+        }),
+      ].join("\n")
+    );
+    assert.equal(validOfficial.length, 2);
+    assert.equal(shouldRejectPincode(validOfficial[0]), false);
+    assert.equal(shouldRejectPincode(validOfficial[1]), true);
+
+    // Invalid non-numeric string must_reject_pincode must throw rather than coerce
+    assert.throws(() =>
+      parseSampleConversationsJsonl(
+        JSON.stringify({
+          conversation_id: "BAD001",
+          customer_turns: ["hi"],
+          gold: { action: "address_update", must_reject_pincode: "yes-invalid" },
+        })
+      )
+    );
+  });
 });

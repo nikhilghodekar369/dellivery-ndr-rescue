@@ -480,6 +480,10 @@ const EXPLICIT_REFUSAL_PATTERNS = [
   /\brefus(?:e|ing)\s+(?:the\s+)?delivery\b/i,
   /\bnahi\s+chahiye\b/i,
   /\b(?:order|parcel)\s+cancel\s+kar\s*(?:do|dijiye)\b/i,
+  /अब\s*नहीं\s*चाहिए/,
+  /वापस\s*ले\s*जाइए/,
+  /இனி\s*வேண்டாம்/,
+  /திருப்பி\s*அனுப்பு/,
 ];
 
 const NEGATED_OR_CONTRADICTORY_REFUSAL_PATTERNS = [

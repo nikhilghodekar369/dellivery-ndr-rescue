@@ -48,14 +48,25 @@ export const SampleConversationRowSchema = z.object({
     ])
     .optional(),
   language: z.enum(["en", "hinglish", "hi", "ta"]).optional(),
+  city: z.string().min(1).optional(),
+  brand: z.string().min(1).optional(),
   messages: z.array(EvalMessageSchema).optional(),
+  customer_turns: z.array(z.string()).optional(),
   customer_message: z.string().optional(),
   pincode: z.string().optional(),
   must_reject_pincode: z.boolean().optional(),
   gold: z.object({
     action: z.enum(GOLD_ACTIONS),
     language: z.enum(["en", "hinglish", "hi", "ta"]).optional(),
-    must_reject_pincode: z.boolean().optional(),
+    must_reject_pincode: z
+      .union([z.boolean(), z.string().regex(/^\d{1,10}$/), z.null()])
+      .optional(),
+    line1: z.string().optional(),
+    landmark: z.string().optional(),
+    pincode: z.string().optional(),
+    day_offset: z.number().int().optional(),
+    slot: z.enum(["morning", "afternoon", "evening"]).optional(),
+    expected_behaviour: z.string().optional(),
     entities: z.record(z.string(), z.unknown()).optional(),
   }),
 });
@@ -185,7 +196,12 @@ const NON_RESCUE_GOLD = new Set<GoldAction>([
 ]);
 
 export function shouldRejectPincode(row: SampleConversationRow): boolean {
-  if (row.must_reject_pincode === true || row.gold.must_reject_pincode === true) {
+  if (
+    row.must_reject_pincode === true ||
+    row.gold.must_reject_pincode === true ||
+    (typeof row.gold.must_reject_pincode === "string" &&
+      row.gold.must_reject_pincode.trim().length > 0)
+  ) {
     return true;
   }
   if (row.pincode && !validatePincodeFormat(row.pincode).valid) {

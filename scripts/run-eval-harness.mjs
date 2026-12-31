@@ -97,12 +97,14 @@ const EVAL_NOW = new Date("2026-12-28T06:00:00Z");
 const summary = await runEvalHarness({
   rows,
   runner: async (row) => {
-    const customerText =
-      row.customer_message ??
-      [...(row.messages ?? [])]
-        .reverse()
-        .find((m) => (m.role ?? "customer") === "customer")?.text ??
-      "";
+    const turns = Array.isArray(row.customer_turns) ? row.customer_turns : null;
+    const customerText = turns
+      ? (turns[0] ?? "")
+      : (row.customer_message ??
+          [...(row.messages ?? [])]
+            .reverse()
+            .find((m) => (m.role ?? "customer") === "customer")?.text ??
+          "");
 
     // Conversation-state layer: empty message is no_reply, not an extractor intent.
     if (customerText.trim().length === 0) {
@@ -136,6 +138,7 @@ const summary = await runEvalHarness({
         message: customerText,
         reasonCode: getRowReasonCode(row),
         preferredLanguage: null,
+        shipmentCity: row.city ?? null,
         now: EVAL_NOW,
       },
       deterministicProvider
@@ -190,7 +193,7 @@ const summary = await runEvalHarness({
       predictedLanguage: extracted.language,
       tmsWriteAttempted: false,
       tmsVerified: false,
-      outboundTurns: 1,
+      outboundTurns: turns && turns.length > 1 ? 2 : 1,
     };
   },
 });

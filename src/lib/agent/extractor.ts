@@ -94,6 +94,12 @@ export interface ExtractorInput {
   reasonCode: NdrReasonCode;
   knownCustomerNames?: string[];
   preferredLanguage?: SupportedLanguage | null;
+  /**
+   * Optional trusted city from the existing shipment/conversation record.
+   * Used ONLY when local extraction finds address components without a city
+   * mentioned in the customer message. Never populated from LLM output.
+   */
+  shipmentCity?: string | null;
   /** Server-supplied current timestamp (Asia/Kolkata evaluated deterministically). */
   now?: Date;
   /**
@@ -172,9 +178,12 @@ const INDIAN_PHONE_RE =
 const ADDRESS_MARKER_RE =
   /\b(?:flat|house|h\.?\s*no\.?|plot|sector|blk|block|apt|apartment|tower|floor|street|st\.?|road|rd\.?|lane|nagar|colony|vihar|enclave|opp\.?|near)\b(?:[^\n;.]{0,60})/gi;
 const PINCODE_RE = /\b(\d{6})\b/;
-const LANDMARK_RE = /\b(?:near|opp\.?|opposite|behind|beside)\s+([^,.;\n]{2,50})/i;
+const LANDMARK_RE =
+  /\b(?:near|opp\.?|opposite|behind|beside|landmark)\s+([^,.;\n]{2,50})/i;
+const SUFFIX_LANDMARK_RE =
+  /(?:,\s*|\s+)([A-Za-z0-9][A-Za-z0-9 .'-]{1,40}?)\s+(?:ke\s+paas|के\s*पास|அருகில்)(?=[,.;\s]|$)/i;
 const LINE1_RE =
-  /\b((?:flat|house|h\.?\s*no\.?|plot|sector)\s*[^.;\n]{2,60})/i;
+  /\b((?:flat|house|h\.?\s*no\.?|plot|sector|[a-z]-\d{1,4})\s*[^.;\n]{2,60})/i;
 const CITY_NAMES =
   "bengaluru|bangalore|mumbai|delhi|new delhi|noida|gurgaon|gurugram|pune|hyderabad|chennai|kolkata|ahmedabad|jaipur|lucknow|nashik|nagpur|indore|surat|kochi|coimbatore|chandigarh";
 const CITY_GLOBAL_RE = new RegExp(`\\b(${CITY_NAMES})\\b`, "gi");
@@ -208,6 +217,7 @@ export function extractLocalAddressCandidates(
 ): LocalAddressCandidates {
   const pinMatch = PINCODE_RE.exec(message);
   const lmMatch = LANDMARK_RE.exec(message);
+  const suffixLmMatch = lmMatch ? null : SUFFIX_LANDMARK_RE.exec(message);
   const lineMatch = LINE1_RE.exec(message);
 
   // Conservative city extraction:
@@ -239,6 +249,10 @@ export function extractLocalAddressCandidates(
     const idx = line1.toLowerCase().indexOf(lmMatch[0].toLowerCase());
     if (idx > 0) line1 = line1.slice(0, idx).replace(/[,\s]+$/, "").trim();
   }
+  if (line1 && suffixLmMatch) {
+    const idx = line1.toLowerCase().indexOf(suffixLmMatch[0].toLowerCase());
+    if (idx > 0) line1 = line1.slice(0, idx).replace(/[,\s]+$/, "").trim();
+  }
   if (line1 && city) {
     const idx = line1.toLowerCase().indexOf(city.toLowerCase());
     if (idx > 0) line1 = line1.slice(0, idx).replace(/[,\s]+$/, "").trim();
@@ -247,7 +261,11 @@ export function extractLocalAddressCandidates(
     line1 = line1.replace(pinMatch[1], "").replace(/[,\s]+$/, "").trim();
   }
 
-  let landmark: string | null = lmMatch ? lmMatch[1].trim() : null;
+  let landmark: string | null = lmMatch
+    ? lmMatch[1].trim()
+    : suffixLmMatch
+      ? suffixLmMatch[1].trim()
+      : null;
   if (landmark && pinMatch) {
     landmark = landmark.replace(pinMatch[1], "").replace(/[,\s]+$/, "").trim();
   }
@@ -409,7 +427,7 @@ export function deterministicExtractJson(
   } else if (/[\u0B80-\u0BFF]/.test(maskedMessage)) {
     language = "ta";
   } else if (
-    /\b(?:kal|aaj|parso|subah|dopahar|shaam|nahi|nahin|chahiye|bhej|kar|mera|mujhe|bhai|haan|ji)\b/i.test(
+    /\b(?:kal|aaj|parso|subah|dopahar|shaam|nahi|nahin|chahiye|bhej|kar|karo|mera|mujhe|bhai|haan|ji|hai|tha|galat|ghar|paas|kya|kyun|tum|bekaar|pagal|dimaag|toh|lunga|batao|accha|phir|sahi|kuch)\b/i.test(
       maskedMessage
     )
   ) {
@@ -424,7 +442,7 @@ export function deterministicExtractJson(
 
   if (
     hasPendingConfirmation &&
-    /^(?:yes|yeah|yep|yup|ok|okay|confirm|confirmed|sure|haan|ha|ji|हाँ|हा|ஆம்)[.!]?$/i.test(
+    /^(?:yes|yeah|yep|yup|ok|okay|confirm|confirmed|sure|haan|ha|ji|हाँ|हा|ஆம்)(?:[,\s]+(?:correct|right|sahi(?:\s+hai)?|सही\s*है|சரி))?[.!]?$/i.test(
       maskedMessage
     )
   ) {
@@ -439,7 +457,7 @@ export function deterministicExtractJson(
     intentConfidence = 0.95;
     ambiguous = false;
   } else if (
-    /\b(?:idiot|stupid|scam|scammer|fraud|fuck(?:ing)?|shit|bastard|shut\s+up|moron|useless\s+company|harass(?:ing|ment)?)\b|बकवास|धोखा|கெட்\s*லாஸ்ட்/i.test(
+    /\b(?:idiots?|stupid|scam|scammer|fraud|fuck(?:ing)?|shit|bastard|shut\s+up|moron|useless\s+company|worst\s+company|go\s+to\s+hell|harass(?:ing|ment)?|bekaar|dimaag\s+mat\s+khao|pagal\s+ho\s+kya)\b|बकवास|धोखा|बेकार|परेशान\s*मत\s*करो|கெட்\s*லாஸ்ட்|பயனற்றவர்கள்|தொல்லை/i.test(
       maskedMessage
     )
   ) {
@@ -455,7 +473,7 @@ export function deterministicExtractJson(
     intentConfidence = 0.92;
     ambiguous = false;
   } else if (
-    /\b(?:cricket|score|weather|temperature|joke|recipe|movie|news|stock\s+price|football|ipl)\b/i.test(
+    /\b(?:cricket|score|weather|temperature|joke|recipe|movie|news|stock\s+price|football|ipl|match|jeeta|recommend\s+a\s+(?:good\s+)?phone|accha\s+phone\s+batao)\b|मैच|जीता|மேட்ச்|ஜெயித்தார்/i.test(
       maskedMessage
     )
   ) {
@@ -463,7 +481,7 @@ export function deterministicExtractJson(
     intentConfidence = 0.92;
     ambiguous = false;
   } else if (
-    /\b(?:prepaid|online\s+pay(?:ment)?|pay\s+online|upi|card)\b|प्रीपेड|ப்ரீபெய்ட்/i.test(
+    /\b(?:prepaid|online\s+pay(?:ment)?|pay\s+online|upi|card)\b|प्रीपेड|ऑनलाइन\s*भुगतान|ப்ரீபெய்ட்|ஆன்லைனில்\s*செலுத்த/i.test(
       maskedMessage
     )
   ) {
@@ -480,7 +498,7 @@ export function deterministicExtractJson(
     intentConfidence = 0.88;
     ambiguous = false;
   } else if (
-    /\b(?:didn'?t\s+order|did\s+not\s+order|never\s+ordered|not\s+ordered|wrong\s+person|maine\s+order\s+nahi\s+kiya)\b|मैंने\s*ऑर्डर\s*नहीं\s*किया|நான்\s*ஆர்டர்\s*செய்யவில்லை/i.test(
+    /\b(?:didn'?t\s+order|did\s+not\s+order|never\s+ordered|not\s+ordered|wrong\s+person|maine\s+order\s+(?:hi\s+)?nahi\s+kiya)\b|मैंने\s*(?:यह\s*)?ऑर्डर\s*नहीं\s*किया|நான்\s*(?:இதை\s*)?ஆர்டர்\s*செய்யவில்லை/i.test(
       maskedMessage
     )
   ) {
@@ -489,7 +507,7 @@ export function deterministicExtractJson(
     intentConfidence = 0.7;
     ambiguous = true;
   } else if (
-    /\b(?:refuse|don'?t\s+want|do\s+not\s+want|return\s+it|send\s+(?:it\s+)?back|rto|nahi\s+chahiye|nahin\s+chahiye|cancel\s+kar\s*do)\b|नहीं\s*चाहिए|वापस\s*भेज|மறுக்கிறேன்|திருப்பி\s*அனுப்பு/i.test(
+    /\b(?:refuse|don'?t\s+want|do\s+not\s+want|return\s+it|send\s+(?:it\s+)?back|rto|nahi\s+chahiye|nahin\s+chahiye|cancel\s+kar\s*do)\b|नहीं\s*चाहिए|वापस\s*(?:भेज|ले\s*जाइए)|रद्द\s*कीजिए|மறுக்கிறேன்|திருப்பி\s*அனுப்பு|இனி\s*வேண்டாம்|ரத்து\s*செய்யுங்கள்/i.test(
       maskedMessage
     )
   ) {
@@ -793,13 +811,18 @@ export async function extractCustomerMessage(
 
   const parsed = parsedResult.data;
   // Never trust model-generated address fields (message sent to model is masked).
-  // Use ONLY locally extracted address candidates.
+  // Use ONLY locally extracted address candidates, falling back to trusted
+  // shipmentCity ONLY when no city was extracted from the message itself.
+  const trustedCity =
+    typeof input.shipmentCity === "string" && input.shipmentCity.trim().length > 0
+      ? input.shipmentCity.trim()
+      : null;
   const entities: ExtractedEntities = {
     day_offset: parsed.entities.day_offset ?? null,
     slot: (parsed.entities.slot as DeliverySlot | null | undefined) ?? null,
     line1: localCandidates.line1,
     landmark: localCandidates.landmark,
-    city: localCandidates.city,
+    city: localCandidates.city ?? (localCandidates.line1 ? trustedCity : null),
     pincode: localCandidates.pincode,
   };
 

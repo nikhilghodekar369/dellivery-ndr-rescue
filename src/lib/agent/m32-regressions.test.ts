@@ -42,6 +42,7 @@ const {
   containsProhibitedPromise,
   validateReattemptDate,
 } = await import("./rules");
+const { evaluateExplicitRefusal } = await import("./persistence-types");
 
 import type { LlmProvider } from "./extractor";
 
@@ -316,5 +317,12 @@ describe("M3.2 lifecycle, date, multilingual, and policy regressions", () => {
       assert.equal(abuseCombo.proposedAction.type, "close_politely");
       assert.equal(abuseCombo.proposedAction.requires_confirmation, false);
     }
+
+    // Multilingual explicit refusal positives + negated/quoted/question negatives
+    assert.equal(evaluateExplicitRefusal("अब नहीं चाहिए, वापस ले जाइए।").explicitRefusal, true);
+    assert.equal(evaluateExplicitRefusal("இனி வேண்டாம், திருப்பி அனுப்புங்கள்.").explicitRefusal, true);
+    assert.equal(evaluateExplicitRefusal("Do not cancel the order, deliver tomorrow").explicitRefusal, false);
+    assert.equal(evaluateExplicitRefusal("Can I cancel the order?").explicitRefusal, false);
+    assert.equal(evaluateExplicitRefusal('He said "cancel the order" earlier').explicitRefusal, false);
   });
 });
