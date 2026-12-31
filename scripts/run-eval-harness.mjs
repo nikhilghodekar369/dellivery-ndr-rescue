@@ -193,7 +193,7 @@ const summary = await runEvalHarness({
       predictedLanguage: extracted.language,
       tmsWriteAttempted: false,
       tmsVerified: false,
-      outboundTurns: turns && turns.length > 1 ? 2 : 1,
+      outboundTurns: Math.max(1, turns?.length ?? 0),
     };
   },
 });

@@ -299,4 +299,33 @@ describe("G1 evaluation harness", () => {
       )
     );
   });
+
+  it("estimates outboundTurns cost accurately for 0, 1, 2, and 3 customer turns", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const os = await import("node:os");
+    const tmpFile = path.join(os.tmpdir(), `dellivery-cost-test-${Date.now()}.jsonl`);
+    const rows = [
+      { id: "t0", reason_code: "CUSTOMER_NOT_REACHABLE", customer_turns: [], gold: { action: "no_reply" } },
+      { id: "t1", reason_code: "CUSTOMER_NOT_REACHABLE", customer_turns: ["Please deliver tomorrow morning."], gold: { action: "reattempt" } },
+      { id: "t2", reason_code: "CUSTOMER_NOT_REACHABLE", customer_turns: ["Please deliver tomorrow morning.", "Yes, correct"], gold: { action: "reattempt" } },
+      { id: "t3", reason_code: "CUSTOMER_NOT_REACHABLE", customer_turns: ["Please deliver tomorrow morning.", "Actually evening", "Yes, correct"], gold: { action: "reattempt" } },
+    ];
+    fs.writeFileSync(tmpFile, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    try {
+      const stdout = execFileSync(
+        process.execPath,
+        [path.join(process.cwd(), "scripts/run-eval-harness.mjs"), "--file", tmpFile],
+        { encoding: "utf8" }
+      );
+      const report = JSON.parse(stdout) as { cases: Array<{ id: string; costInr: number }> };
+      const byId = new Map(report.cases.map((c) => [c.id, c.costInr]));
+      // Default model: 0.25 infra + 0.35 * outboundTurns
+      assert.equal(byId.get("t0"), 0.25);
+      assert.equal(byId.get("t1"), 0.6);
+      assert.equal(byId.get("t2"), 0.95);
+      assert.equal(byId.get("t3"), 1.3);
+    } finally {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    }
+  });
 });
