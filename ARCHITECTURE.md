@@ -34,11 +34,11 @@ flowchart LR
 ## NDR Lookup Performance & Rate-Limit Strategy (M2)
 - `TmsClient` enforces a process-wide sliding-window cap of **28 req/min** (headroom under the 30 req/min/key limit).
 - **Confirmed contract:** `GET /v1/ndr?status=open&page=N&per_page=50`. Scanning 2,000 open NDRs requires 40 pages — at 28 req/min, a cold uncached full scan takes **~86 seconds** (plus any 429/5xx backoff), exceeding typical synchronous request timeouts.
-- **Observed unconfirmed probe (2026-12-27 audit):** `GET /v1/ndr?awb=<redacted>` returned HTTP 200 with `data[]` and `next_page: null` (`docs/stage-3c-3b-tms-capability-audit.md`), which would reduce lookup to **1 request (~100–300 ms)**. Because unknown-AWB and multi-match semantics are not yet confirmed in writing, `handlers.ts` intentionally retains `listAllNdrs({ status: "open" })` until Stage 5C verifies `?awb=` live.
-- **Scalable production strategy:**
-  1. Check local PostgreSQL `conversations` index `(tenant_id, awb)` first (0 TMS calls on repeat lookups).
-  2. Maintain a background incremental polling sync into Postgres (respecting `28 req/min` headroom and `next_page`) so synchronous intake reads Postgres instead of paginating TMS per request.
-  3. Enable `GET /v1/ndr?awb={awb}` fast-path **only** after Stage 5C verifies exact filtering, empty results on unknown AWBs, and multi-NDR behavior against the live sandbox.
+- **Implemented fast-path:** `handlers.ts` calls O(1) `GET /v1/ndr?awb={awb}` (`tms.getNdrByAwb`) first, falling back to `listAllNdrs({ status: "open" })` only when `getNdrByAwb` is absent on a test mock.
+- **Automated NDR ingestion (Gate 1):**
+  1. Durable background polling worker (`src/lib/tms/ndr-poller.ts`, `migrations/004_ndr_poll_runs.sql`) tracks poll runs with single-active-run lease per tenant, crash recovery, bounded `maxPages`, and `28 req/min` rate-limit headroom.
+  2. Both polling and any future verified webhook adapter share one idempotent boundary (`src/lib/tms/ndr-ingestion.ts` → `orchestrator.ingestNdrEvent()`), emitting 6 explicit outcomes (`ingested`, `already_ingested`, `invalid_event`, `temporarily_failed`, `permanently_rejected`, `manual_investigation`).
+  3. Inbound TMS webhook adapter (`src/lib/tms/ndr-webhook.ts`) stays **intentionally disabled** (`501`) until Dellivery confirms payload schema, signing header, and retry semantics.
 
 ## Trade-offs & Known Limitations
 - Login throttling and the `TmsClient` sliding-window limiter are process-local (in-memory); multi-replica deployments require Redis/shared rate limiting.
