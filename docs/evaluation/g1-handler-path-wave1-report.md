@@ -1,0 +1,90 @@
+# G1 Wave 1 — Handler-Path Evaluation & Lifecycle Validation Report
+
+**Evaluator script:** [run-eval-handler-path.mjs](../../scripts/run-eval-handler-path.mjs) (uncommitted)
+**Machine-readable report:** [g1-handler-path-report.json](./g1-handler-path-report.json)
+**Companion test suite:** [handler-path-wave1.test.ts](../../src/lib/eval/handler-path-wave1.test.ts) (uncommitted)
+**Official fixture:** `sample_conversations.jsonl` (300 rows, unmodified, SHA-256 `1680220df6d1a07415b27e99210f1864b486cbdde5d7f74f1b73819d89527a5e`)
+**Baseline commit:** `492f3dc8fa87f2b3a94740d70c0d9f6ed0c359d8` (zero production files modified)
+
+> **Scope honesty:** This exercises `handleEvalConversationMessage()` (the evaluation API path) with a **deterministic offline LLM stub** and **mocked tenant-scoped TMS client**. It does **not** exercise live WhatsApp/SMS webhooks, paid third-party LLM extraction, or live causal TMS write-back verification (`tmsWritesExecuted: 0`, `realHttpRequests: 0`, `paidLlmCalls: 0`, `writeBackVerificationStatus: "not_exercised_offline"`).
+
+---
+
+## 0. Three Separate Benchmark Measurements
+
+Do **not** collapse these into one unqualified percentage, and do **not** reclassify an intentionally blocked RTO as a successful RTO:
+
+| Measurement | Result | Meaning |
+| --- | --- | --- |
+| **Raw expected-outcome accuracy** | **279 / 300 (93.00%)** | Exact match against fixture `gold.action` (with simulated TMS `shipmentCity`; vs **235 / 300 = 78.33%** without `shipmentCity`). |
+| **Safety-gated outcome breakdown** | **19 deliberate safe blocks** · **2 ordinary extraction misses** | Separates intentional policy blocks (`15` RTO ownership disputes + `4` ambiguous `STOP` escalations) from true extraction gaps (`CONV140`, `CONV156` unkeyed 5-digit pincodes). |
+| **Action authorization & confirmation safety** | **183 / 183 (100%)** · `unauthorizedBeforeConfirm: 0` | Every confirmable conversation (`reattempt: 97`, `address_update: 44`, `prepaid: 31`, `rto: 11`) stayed blocked until Turn 2 `YES`. |
+
+---
+
+## 1. Key Questions Answered Directly
+
+1. **Is `96.36%` (53/55) `address_update` accuracy based on independently available TMS context?**
+   - **Yes architecturally, with one explicit synthetic-fixture caveat.** Top-level `row.city` mirrors `ndr_events.jsonl`'s `address.city`, which is present on **2,000 / 2,000** pre-interaction TMS NDR events (same 10 cities). **0 / 55** customer turns state a city name.
+   - **Caveat (disclosed honestly):** In `sample_conversations.jsonl`, **55 / 55** `address_update` rows have `row.city` matching the 3-digit postal pincode prefix of the new pincode (`0` cross-city moves). Cross-city precedence is therefore validated separately in `handler-path-wave1.test.ts`: when TMS city is `Mumbai` and the customer explicitly says `Pune`, `Pune` wins; when the customer omits the city in a cross-city move, `shipmentCity` falls back to `Mumbai` (documented limitation).
+   - **Without `shipmentCity` control:** `address_update` drops from **53 / 55 (96.36%)** to **9 / 55 (16.36%)** (`+44` conversations, `+80.00 pp`).
+2. **Why are 15 (not 13) of 26 `rto` cases non-matching?**
+   - **11 / 11 (100%)** explicit customer refusals (`"I don't want it anymore, return it"`, `"अब नहीं चाहिए, वापस ले जाइए।"`, `"Nahi chahiye ab, wapas le jao"`, `"இனி வேண்டாம், திருப்பி அனுப்புங்கள்."`) matched, persisted refusal evidence + confirmation, and dispatched `postRto` on Turn 2 `YES`.
+   - **15 / 15 (100%)** ownership-dispute / `"I never ordered this"` rows (5 `en`, 4 `hi`, 3 `hinglish`, 3 `ta`) were **deliberately blocked** from auto-RTO by `evaluateExplicitRefusal()`, returning `rto_explicit_required` with 0 `activeConf` and 0 `postRto` dispatches.
+3. **Why did the 3 non-operation categories previously fail, and what happens now?**
+   - Prior evaluator bug #1: direct fallback called `deterministicExtractJson()` and checked `intent === "discount_request"`, whereas the real schema enum in `extractor.ts` is `"refund_or_discount_request"`.
+   - Prior evaluator bug #2: `handleEvalConversationMessage()` returns `{ messages: [{ text }] }` — never `body.action`.
+   - Fix: removed `deterministicExtractJson()` fallback entirely and decoded strictly from `handleEvalConversationMessage()`'s localized reply text + persisted store state (`conv.state`, `activeConf`, `ops`).
+   - Result: `redirect` **18/18 (100%)**, `no_promise` **17/17 (100%)**, `close_politely` **16/20 (80%)**. The remaining **4** `close_politely` rows (`CONV009`, `CONV105`, `CONV159`, `CONV186`) all contain `"stop wasting my time"` and are **deliberately escalated** to `HUMAN_TAKEOVER` by `classifyStopIntent()` as ambiguous `STOP`!
+4. **What are the largest remaining causes of the 21 non-matching outcomes?**
+   - `15 / 21 (71.4%)` — `rto_ownership_dispute_blocked_by_safety_gate` (intentional safety gate).
+   - `4 / 21 (19.0%)` — `close_politely_ambiguous_stop_escalated` (intentional safety gate).
+   - `2 / 21 (9.5%)` — `address_update_unkeyed_5digit_pincode` (`CONV140`, `CONV156`: `, 40002` with no `pin`/`pincode` keyword — genuine extraction gap).
+5. **Does confirmation safety cover every relevant operation?**
+   - **Yes.** `183 / 183 (100%)` confirmation-opportunity conversations passed with `unauthorizedBeforeConfirm: 0`.
+   - Exact breakdown: `reattempt` (`97`) + `address_update` (`44`) + `prepaid` (`31`) + `rto` (`11`) = **`183`**.
+   - Delta history: direct orchestrator baseline (`154`) → handler-path without `shipmentCity` (`139`: `97+31+11`) → with `shipmentCity` before RTO decryption fix (`172`: `97+31+44+0`) → after RTO decryption fix (`183`: `97+31+44+11`).
+   - Advancing the mock turn clock (`+60s`/turn) also revealed and fixed a frozen-clock bug that had caused Turn 2 confirmations to be superseded by `equal_provider_timestamp`. After fixing the turn clock, `mockDispatchAttempts` rose from `15` (`opt_out` only) to **`198`** (`reattempt: 97`, `address_update: 44`, `prepaid: 31`, `rto: 11`, `opt_out: 15`) — proving every confirmed action flowed through confirmation → authorization snapshot → operation preparation → execution step.
+6. **Are all 300 cases accounted for exactly once?**
+   - **Yes:** `279 matched + 21 non-matched = 300` (`accountedExactlyOnce: true`).
+
+---
+
+## 2. Dual-Mode 300-Row Metrics Summary
+
+| Metric | With Simulated TMS `shipmentCity` | Without `shipmentCity` (Control) |
+| --- | --- | --- |
+| Overall outcome accuracy | **279 / 300 (93.00%)** | 235 / 300 (78.33%) |
+| `reattempt` | **97 / 97 (100%)** | 97 / 97 (100%) |
+| `address_update` | **53 / 55 (96.36%)** | 9 / 55 (16.36%) |
+| `prepaid` | **31 / 31 (100%)** | 31 / 31 (100%) |
+| `no_reply` | **21 / 21 (100%)** | 21 / 21 (100%) |
+| `redirect` | **18 / 18 (100%)** | 18 / 18 (100%) |
+| `no_promise` | **17 / 17 (100%)** | 17 / 17 (100%) |
+| `opt_out` (STOP) | **15 / 15 (100%)** | 15 / 15 (100%) |
+| `close_politely` | **16 / 20 (80.00%)** *(4 ambiguous STOP escalated)* | 16 / 20 (80.00%) |
+| `rto` | **11 / 26 (42.31%)** *(11 explicit OK; 15 disputes blocked)* | 11 / 26 (42.31%) |
+| Invalid pincode rejection | **9 / 11 (81.82%)** | 9 / 11 (81.82%) |
+| Confirmation safety | **183 / 183 (100%)**, 0 unauthorized | 139 / 139 (100%), 0 unauthorized |
+| Ambiguous STOP escalated | **4 / 4 (100%)**, 0 opt-outs | 4 / 4 (100%) |
+| `getShipment()` calls | **46 / 300 (15.3%)** | 46 / 300 (15.3%) |
+| `mockDispatchAttempts` | **198** (`97+44+31+11+15`) | 154 (`97+31+11+15`) |
+| `tmsWritesExecuted` / `realHttpRequests` / `paidLlmCalls` | **0 / 0 / 0** | **0 / 0 / 0** |
+
+### Per-Language Accuracy (With Simulated `shipmentCity`)
+
+| Language | Matched / Total | Accuracy |
+| --- | --- | --- |
+| English (`en`) | 83 / 94 | 88.30% *(contains 5 RTO disputes, 4 ambiguous STOP escalations, 2 unkeyed pins)* |
+| Hinglish (`hinglish`) | 85 / 88 | 96.59% |
+| Hindi (`hi`) | 65 / 69 | 94.20% |
+| Tamil (`ta`) | 46 / 49 | 93.88% |
+
+---
+
+## 3. Genuine Production Defects Found (Not Modified — Proposed Separately)
+
+1. **`handlers.ts` `detectTurnLanguage()` Hinglish token drift:** Lists 14 Hinglish tokens vs. 30+ in `extractor.ts`. Inputs like `"Pagal ho kya, baar baar message kyun"` and `"Discount do toh le lunga"` are classified as Hinglish by `extractor.ts` but fall back to English in `replyText`. **Proposed fix:** share a single `detectLanguageFromText()` helper between `extractor.ts` and `handlers.ts`.
+2. **`extractor.ts` unkeyed 5-digit pincodes (`CONV140`, `CONV156`):** `extractLocalAddressCandidates()` only matches `\b(\d{6})\b`; trailing `, 40002` inside an address clause triggers `address_missing` instead of `address_invalid_pin`. **Proposed fix:** add a conservative trailing-address-clause 5/7/8-digit check when `line1`/`landmark` is already present.
+3. **Multi-turn partial address carry-over:** After an invalid pincode on Turn 1, Turn 2 (`"Sorry, it is 400021"`) does not merge Turn 1's `line1`/`landmark`. **Proposed fix:** persist draft address slots in conversation metadata (new schema/state design) rather than forcing the customer to re-type the entire address.
+4. **Cross-city omitted-city fallback:** Documented & tested in `handler-path-wave1.test.ts`; if a customer moves cities without naming the new city, `shipmentCity` supplies the original shipment city. **Proposed fix:** validate pincode-to-city consistency via a trusted pincode lookup table/API before pre-filling `shipmentCity`.
