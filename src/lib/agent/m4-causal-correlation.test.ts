@@ -258,4 +258,31 @@ describe("M4 Option A: forward-compatible causal correlation profile (offline on
     assert.equal(invalidSkew.classification, "inconclusive");
     assert.ok(invalidSkew.evidenceCodes.includes("FUTURE_TIMESTAMP_EXCEEDS_SKEW"));
   });
+
+  it("14. rejects unsafe integer source_version or beforeVersion as inconclusive", () => {
+    const unsafeSource = evaluateCausalReadBackEvidence({
+      ...BASE,
+      beforeVersion: 1,
+      response: {
+        awb: "AWB-100",
+        operation_id: "op-100",
+        source_version: Number.MAX_SAFE_INTEGER + 1,
+        source_updated_at: "2026-12-28T06:00:05.000Z",
+      },
+    });
+    assert.equal(unsafeSource.classification, "inconclusive");
+    assert.ok(unsafeSource.evidenceCodes.includes("MISSING_SOURCE_VERSION"));
+
+    const unsafeBefore = evaluateCausalReadBackEvidence({
+      ...BASE,
+      beforeVersion: Number.MAX_SAFE_INTEGER + 1,
+      response: {
+        awb: "AWB-100",
+        operation_id: "op-100",
+        source_version: Number.MAX_SAFE_INTEGER + 2,
+        source_updated_at: "2026-12-28T06:00:05.000Z",
+      },
+    });
+    assert.equal(unsafeBefore.classification, "inconclusive");
+  });
 });

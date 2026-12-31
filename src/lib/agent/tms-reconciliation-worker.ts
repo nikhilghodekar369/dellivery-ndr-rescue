@@ -890,7 +890,7 @@ export function evaluateCausalReadBackEvidence(
   const rawUpdatedAt = typeof body.source_updated_at === "string" && body.source_updated_at.trim().length > 0
     ? body.source_updated_at.trim()
     : null;
-  const rawVersion = typeof body.source_version === "number" && Number.isInteger(body.source_version)
+  const rawVersion = typeof body.source_version === "number" && Number.isSafeInteger(body.source_version)
     ? body.source_version
     : null;
   const versionStr = rawVersion !== null ? String(rawVersion) : null;
@@ -985,7 +985,7 @@ export function evaluateCausalReadBackEvidence(
       sourceVersion: null,
     };
   }
-  if (rawVersion <= input.beforeVersion) {
+  if (!Number.isSafeInteger(input.beforeVersion) || rawVersion <= input.beforeVersion) {
     return {
       classification: "inconclusive",
       evidenceCodes: ["SOURCE_VERSION_NOT_NEWER"],
