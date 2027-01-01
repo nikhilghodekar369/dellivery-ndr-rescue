@@ -23,6 +23,7 @@ function buildServices(): EvalHandlerServices {
     },
     encryptInboxPayload: services.encryptInboxPayload,
     encryptMessageText: services.encryptMessageText,
+    decryptMessageText: services.decryptMessageText,
     encryptOperationPayload: services.encryptOperationPayload,
     decryptOperationPayload: services.decryptOperationPayload,
     close: services.close,

@@ -525,6 +525,7 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
     let calls = 0;
     const orch = new ConversationOrchestrator({
       store,
+      now: () => new Date("2026-12-28T06:00:00.000Z"),
       llm: {
         async completeJson() {
           calls += 1;
@@ -878,6 +879,7 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
 
     const orch = new ConversationOrchestrator({
       store,
+      now: () => new Date("2026-12-28T06:00:00.000Z"),
       llm: mockLlm({ ok: true, rawText: okReattemptRaw(2, "morning") }),
     });
 
@@ -1057,6 +1059,7 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
 
     const orch = new ConversationOrchestrator({
       store,
+      now: () => new Date("2026-12-28T06:00:00.000Z"),
       llm: mockLlm({ ok: true, rawText: okReattemptRaw(2, "morning") }),
     });
 
@@ -1264,6 +1267,7 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
 
     const orch = new ConversationOrchestrator({
       store,
+      now: () => new Date("2026-12-28T06:00:00.000Z"),
       llm: mockLlm({ ok: true, rawText: okReattemptRaw(2, "morning") }),
     });
 
@@ -1330,6 +1334,7 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
 
     const orch = new ConversationOrchestrator({
       store,
+      now: () => new Date("2026-12-28T06:00:00.000Z"),
       llm: mockLlm({ ok: true, rawText: okReattemptRaw(2, "morning") }),
     });
 
@@ -1407,6 +1412,7 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
 
     const orch = new ConversationOrchestrator({
       store,
+      now: () => new Date("2026-12-28T06:00:00.000Z"),
       llm: {
         async completeJson() {
           await new Promise((r) => setTimeout(r, 120));
@@ -1550,6 +1556,7 @@ describe("ConversationOrchestrator (Stage 3B-3 recovery & concurrency)", () => {
 
     const orch = new ConversationOrchestrator({
       store,
+      now: () => new Date("2026-12-28T06:00:00.000Z"),
       llm: mockLlm({ ok: true, rawText: okReattemptRaw(2, "morning") }),
     });
 

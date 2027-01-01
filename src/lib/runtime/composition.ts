@@ -42,6 +42,11 @@ export interface RuntimeServices {
     messageId: string,
     plaintext: string
   ) => string;
+  decryptMessageText: (
+    tenantId: string,
+    messageId: string,
+    ciphertext: string
+  ) => string;
   encryptOperationPayload: (
     tenantId: string,
     authorizationId: string,
@@ -134,6 +139,22 @@ export function createRuntimeServices(
       keyring
     );
 
+  const decryptMessageText = (
+    tenantId: string,
+    messageId: string,
+    ciphertext: string
+  ): string =>
+    decryptAead(
+      ciphertext,
+      {
+        tenantId,
+        table: "messages",
+        column: "raw_text_encrypted",
+        recordId: messageId,
+      },
+      keyring
+    );
+
   const encryptOperationPayload = (
     tenantId: string,
     authorizationId: string,
@@ -194,6 +215,7 @@ export function createRuntimeServices(
     tmsWorkerClient,
     encryptInboxPayload,
     encryptMessageText,
+    decryptMessageText,
     encryptOperationPayload,
     decryptOperationPayload,
     decryptInboxPayload,

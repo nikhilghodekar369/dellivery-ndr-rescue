@@ -1401,6 +1401,12 @@ export interface StoreTx {
     providerName: string,
     providerMessageId: string
   ): Promise<MessageRecord | null>;
+  /** Returns up to `limit` (1..10) most recent inbound messages, oldest first, tenant-scoped. */
+  listRecentInboundMessages(
+    tenantId: string,
+    conversationId: string,
+    limit: number
+  ): Promise<MessageRecord[]>;
   claimOutboundMessageLeaseOnly(params: {
     tenantId: string;
     workerId: string;

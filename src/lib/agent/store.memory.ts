@@ -3077,6 +3077,25 @@ export class InMemoryConversationStore implements ConversationStore {
         return null;
       },
 
+      listRecentInboundMessages: async (tenantId, conversationId, limit) => {
+        const clamped = Math.max(1, Math.min(10, Math.floor(limit)));
+        const matches: MessageRecord[] = [];
+        for (const msg of this.messages.values()) {
+          if (
+            msg.tenant_id === tenantId &&
+            msg.conversation_id === conversationId &&
+            msg.direction === "inbound"
+          ) {
+            matches.push(clone(msg));
+          }
+        }
+        matches.sort((a, b) => {
+          const cmp = a.created_at.localeCompare(b.created_at);
+          return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+        });
+        return matches.slice(-clamped);
+      },
+
       claimOutboundMessageLeaseOnly: async ({
         tenantId,
         workerId,
