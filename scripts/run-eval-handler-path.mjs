@@ -363,6 +363,7 @@ async function runPass({ provideShipmentCity }) {
       now: () => currentTurnNow,
       encryptInboxPayload: (_t, _id, p) => `enc::${p}`,
       encryptMessageText: (_t, _id, p) => `enc::${p}`,
+      decryptMessageText: (_t, _id, c) => c.replace(/^enc::/, ""),
       encryptOperationPayload: (_t, _id, p) => `enc::${p}`,
       decryptOperationPayload: (_t, _id, c) => c.replace(/^enc::/, ""),
       close: async () => {},

@@ -1408,6 +1408,21 @@ export class PostgresConversationStore implements ConversationStore {
         return res.rows[0] ? mapMessage(res.rows[0]) : null;
       },
 
+      listRecentInboundMessages: async (tenantId, conversationId, limit) => {
+        const clamped = Math.max(1, Math.min(10, Math.floor(limit)));
+        const res = await client.query<MessageRow>(
+          `SELECT * FROM (
+             SELECT * FROM messages
+             WHERE tenant_id = $1 AND conversation_id = $2 AND direction = 'inbound'
+             ORDER BY created_at DESC, id DESC
+             LIMIT $3
+           ) recent
+           ORDER BY created_at ASC, id ASC`,
+          [tenantId, conversationId, clamped]
+        );
+        return res.rows.map(mapMessage);
+      },
+
       // ---------------------------------------------------------------------
       // Stage 4B-B4: Delivery receipts & atomic inbound/control ingestion
       // ---------------------------------------------------------------------

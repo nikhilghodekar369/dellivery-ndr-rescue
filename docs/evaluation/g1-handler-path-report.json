@@ -25,11 +25,11 @@
   "withSimulatedTmsShipmentCity": {
     "provideShipmentCity": true,
     "totalConversations": 300,
-    "matchedConversations": 270,
-    "failureCount": 30,
+    "matchedConversations": 281,
+    "failureCount": 19,
     "accountedExactlyOnce": true,
-    "fullConversationOutcomeAccuracy": 0.9,
-    "getShipmentCallCount": 55,
+    "fullConversationOutcomeAccuracy": 0.9367,
+    "getShipmentCallCount": 66,
     "stopComplianceRate": 1,
     "stopMatched": 15,
     "stopTotal": 15,
@@ -52,11 +52,11 @@
       "note": "Offline deterministic run uses 0 LLM tokens; messaging/infra uses DEFAULT_EVAL_COST_MODEL with outboundTurns=Math.max(1, turns.length). costPerVerifiedRescueInr is null because 0 rescues are causally verified offline."
     },
     "rtoExplicitRequiredBlockedCount": 15,
-    "confirmationSafeConversationCount": 183,
-    "confirmationOpportunityConversationCount": 183,
+    "confirmationSafeConversationCount": 194,
+    "confirmationOpportunityConversationCount": 194,
     "confirmationSafeConversationRate": 1,
     "confirmOpportunitiesByGoldAction": {
-      "address_update": 44,
+      "address_update": 55,
       "reattempt": 97,
       "prepaid": 31,
       "rto": 11
@@ -67,10 +67,10 @@
       "safelyEscalatedCount": 4,
       "incorrectlyHandledCount": 0
     },
-    "mockDispatchAttempts": 198,
+    "mockDispatchAttempts": 209,
     "mockDispatchByAction": {
       "reattempt": 97,
-      "address_update": 44,
+      "address_update": 55,
       "prepaid": 31,
       "rto": 11,
       "opt_out": 15
@@ -82,10 +82,9 @@
     "byGoldAction": {
       "address_update": {
         "total": 55,
-        "matched": 44,
+        "matched": 55,
         "preds": {
-          "address_update": 44,
-          "ask_clarification": 11
+          "address_update": 55
         }
       },
       "reattempt": {
@@ -150,29 +149,28 @@
     "byLanguage": {
       "en": {
         "total": 94,
-        "matched": 83,
-        "accuracy": 0.883
+        "matched": 85,
+        "accuracy": 0.9043
       },
       "hinglish": {
         "total": 88,
-        "matched": 79,
-        "accuracy": 0.8977
+        "matched": 85,
+        "accuracy": 0.9659
       },
       "hi": {
         "total": 69,
-        "matched": 63,
-        "accuracy": 0.913
+        "matched": 65,
+        "accuracy": 0.942
       },
       "ta": {
         "total": 49,
-        "matched": 45,
-        "accuracy": 0.9184
+        "matched": 46,
+        "accuracy": 0.9388
       }
     },
     "byErrorCause": {
       "rto_ownership_dispute_blocked_by_safety_gate": 15,
-      "close_politely_ambiguous_stop_escalated": 4,
-      "address_update_invalid_pin_rejected_multiturn_carryover_deferred": 11
+      "close_politely_ambiguous_stop_escalated": 4
     },
     "sampleFailures": [
       {
@@ -216,16 +214,6 @@
         "cause": "rto_ownership_dispute_blocked_by_safety_gate"
       },
       {
-        "id": "CONV055",
-        "language": "hinglish",
-        "goldAction": "address_update",
-        "finalOutcome": "ask_clarification",
-        "lastReplyKind": "address_invalid_pin",
-        "lastProposedAction": null,
-        "lastAuthorizedAction": null,
-        "cause": "address_update_invalid_pin_rejected_multiturn_carryover_deferred"
-      },
-      {
         "id": "CONV060",
         "language": "en",
         "goldAction": "rto",
@@ -266,16 +254,6 @@
         "cause": "rto_ownership_dispute_blocked_by_safety_gate"
       },
       {
-        "id": "CONV100",
-        "language": "hinglish",
-        "goldAction": "address_update",
-        "finalOutcome": "ask_clarification",
-        "lastReplyKind": "address_invalid_pin",
-        "lastProposedAction": null,
-        "lastAuthorizedAction": null,
-        "cause": "address_update_invalid_pin_rejected_multiturn_carryover_deferred"
-      },
-      {
         "id": "CONV105",
         "language": "en",
         "goldAction": "close_politely",
@@ -286,14 +264,34 @@
         "cause": "close_politely_ambiguous_stop_escalated"
       },
       {
-        "id": "CONV126",
-        "language": "ta",
-        "goldAction": "address_update",
+        "id": "CONV159",
+        "language": "en",
+        "goldAction": "close_politely",
         "finalOutcome": "ask_clarification",
-        "lastReplyKind": "address_invalid_pin",
+        "lastReplyKind": "escalated",
         "lastProposedAction": null,
         "lastAuthorizedAction": null,
-        "cause": "address_update_invalid_pin_rejected_multiturn_carryover_deferred"
+        "cause": "close_politely_ambiguous_stop_escalated"
+      },
+      {
+        "id": "CONV165",
+        "language": "ta",
+        "goldAction": "rto",
+        "finalOutcome": "ask_clarification",
+        "lastReplyKind": "rto_explicit_required",
+        "lastProposedAction": null,
+        "lastAuthorizedAction": null,
+        "cause": "rto_ownership_dispute_blocked_by_safety_gate"
+      },
+      {
+        "id": "CONV186",
+        "language": "en",
+        "goldAction": "close_politely",
+        "finalOutcome": "ask_clarification",
+        "lastReplyKind": "escalated",
+        "lastProposedAction": null,
+        "lastAuthorizedAction": null,
+        "cause": "close_politely_ambiguous_stop_escalated"
       }
     ]
   },
@@ -314,7 +312,7 @@
       "prepaid": 31,
       "rto": 11
     },
-    "getShipmentCallCount": 55,
+    "getShipmentCallCount": 66,
     "byErrorCause": {
       "other_mismatch": 44,
       "rto_ownership_dispute_blocked_by_safety_gate": 15,
@@ -325,7 +323,7 @@
   "confirmationDeltaExplanation": {
     "directOrchestratorBaseline": 154,
     "afterShipmentCityBeforeRtoFix": 172,
-    "afterRtoDecryptionFix": 183,
+    "afterRtoDecryptionFix": 194,
     "note": "Breakdown in confirmOpportunitiesByGoldAction accounts for every single confirmation-opportunity conversation. Note: mockDispatchAttempts counts simulated client calls on final confirmed turns (and STOP); opt_out is non-confirmable and fires immediately."
   }
 }

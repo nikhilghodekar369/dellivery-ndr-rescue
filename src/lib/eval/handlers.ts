@@ -41,9 +41,11 @@ import {
   type BrandConfigStore,
   type BrandTone,
 } from "../agent/brand-config";
+import { mergeAddressDraftFromHistory } from "../agent/address-draft";
 import {
   detectLanguageFromText,
   deterministicExtractJson,
+  extractLocalAddressCandidates,
   extractMalformedPincodeCandidate,
   OpenAiCompatibleProvider,
   type LlmProvider,
@@ -58,7 +60,11 @@ import { validatePincodeFormat } from "../agent/rules";
 import { runSingleTmsExecutionStep } from "../agent/tms-execution-worker";
 import { runSingleReconciliationStep } from "../agent/tms-reconciliation-worker";
 import { transitionConversation } from "../agent/state-machine";
-import type { NdrReasonCode, SupportedLanguage } from "../agent/types";
+import type {
+  ExtractedEntities,
+  NdrReasonCode,
+  SupportedLanguage,
+} from "../agent/types";
 import { NO_STORE_HEADERS } from "../ops/auth";
 import { classifySafeErrorCode, logSafeError } from "../runtime/logger";
 
@@ -88,6 +94,12 @@ export interface EvalHandlerServices {
     tenantId: string,
     messageId: string,
     plaintext: string
+  ) => string;
+  /** Optional server-side AEAD decryption for multi-turn address draft carry-over. */
+  decryptMessageText?: (
+    tenantId: string,
+    messageId: string,
+    ciphertext: string
   ) => string;
   encryptOperationPayload: (
     tenantId: string,
@@ -326,6 +338,113 @@ function localizeEvalReply(
     case "clarify":
       return "Thank you for your reply. Please share your preferred delivery option (new date & slot, updated address with pincode, prepaid switch, or refusal) so we can update your shipment.";
   }
+}
+
+async function fetchTrustedShipmentCity(
+  services: EvalHandlerServices,
+  awb: string
+): Promise<string | null> {
+  if (typeof services.tms.getShipment !== "function") return null;
+  try {
+    const shipment = await services.tms.getShipment(awb);
+    const sObj =
+      shipment && typeof shipment === "object"
+        ? (shipment as { awb?: unknown; address?: { city?: unknown } })
+        : null;
+    if (
+      sObj &&
+      sObj.awb === awb &&
+      typeof sObj.address?.city === "string" &&
+      sObj.address.city.trim().length > 0
+    ) {
+      return sObj.address.city.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveCarryOverAddressEntities(params: {
+  services: EvalHandlerServices;
+  tenantId: string;
+  conversationId: string;
+  awb: string;
+  currentEntities: ExtractedEntities;
+  initialShipmentCity: string | null;
+  now: Date;
+}): Promise<{
+  entities: {
+    line1?: string | null;
+    landmark?: string | null;
+    city?: string | null;
+    pincode?: string | null;
+  };
+  malformedPin: string | null;
+  hasAllFields: boolean;
+  usedPriorTurnCarryOver: boolean;
+} | null> {
+  if (!params.services.decryptMessageText) return null;
+  const recentMsgs = await params.services.store.withTransaction((tx) =>
+    tx.listRecentInboundMessages(params.tenantId, params.conversationId, 5)
+  );
+  if (recentMsgs.length < 2) return null;
+
+  const decryptedTexts: string[] = [];
+  for (const m of recentMsgs) {
+    try {
+      decryptedTexts.push(
+        params.services.decryptMessageText(
+          params.tenantId,
+          m.id,
+          m.raw_text_encrypted
+        )
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  let merged = mergeAddressDraftFromHistory({
+    inboundTextsOldestFirst: decryptedTexts,
+    currentEntities: params.currentEntities,
+    trustedShipmentCity: params.initialShipmentCity,
+    extractLocal: extractLocalAddressCandidates,
+    extractMalformedPin: extractMalformedPincodeCandidate,
+    isValidPinFormat: (pin) => validatePincodeFormat(pin, params.now).valid,
+  });
+
+  if (
+    !merged.malformedPin &&
+    merged.usedPriorTurnCarryOver &&
+    merged.entities.line1 &&
+    merged.entities.landmark &&
+    merged.entities.pincode &&
+    !merged.entities.city &&
+    !params.initialShipmentCity
+  ) {
+    const fetchedCity = await fetchTrustedShipmentCity(
+      params.services,
+      params.awb
+    );
+    if (fetchedCity) {
+      merged = mergeAddressDraftFromHistory({
+        inboundTextsOldestFirst: decryptedTexts,
+        currentEntities: params.currentEntities,
+        trustedShipmentCity: fetchedCity,
+        extractLocal: extractLocalAddressCandidates,
+        extractMalformedPin: extractMalformedPincodeCandidate,
+        isValidPinFormat: (pin) => validatePincodeFormat(pin, params.now).valid,
+      });
+    }
+  }
+
+  return {
+    entities: merged.entities,
+    malformedPin: merged.malformedPin,
+    hasAllFields: merged.hasAllRequiredFields,
+    usedPriorTurnCarryOver: merged.usedPriorTurnCarryOver,
+  };
 }
 
 async function resolveBrandConfig(
@@ -830,26 +949,9 @@ export async function handleEvalConversationMessage(
     if (
       /\b(?:address|flat|house|h\.?\s*no\.?|plot|sector|pincode|pin\s*code|pin)\b|पता|पिन\s*कोड|முகவரி|பின்\s*கோடு|பின்கோடு/i.test(
         text
-      ) &&
-      typeof services.tms.getShipment === "function"
+      )
     ) {
-      try {
-        const shipment = await services.tms.getShipment(pre.conv.awb);
-        const sObj =
-          shipment && typeof shipment === "object"
-            ? (shipment as { awb?: unknown; address?: { city?: unknown } })
-            : null;
-        if (
-          sObj &&
-          sObj.awb === pre.conv.awb &&
-          typeof sObj.address?.city === "string" &&
-          sObj.address.city.trim().length > 0
-        ) {
-          shipmentCity = sObj.address.city.trim();
-        }
-      } catch {
-        shipmentCity = null;
-      }
+      shipmentCity = await fetchTrustedShipmentCity(services, pre.conv.awb);
     }
 
     const result = await orchestrator.processInboundMessage({
@@ -1129,8 +1231,8 @@ export async function handleEvalConversationMessage(
       if (!isActionAllowedForBrand(brandConfig, confirmableAction)) {
         replyText = `This brand does not permit automated ${confirmableAction.replace(/_/g, " ")} updates. A support agent will review your request.`;
       } else if (confirmableAction === "address_update") {
-        const entities = result.entities ?? {};
-        const hasAllFields = Boolean(
+        let entities = result.entities ?? {};
+        let hasAllFields = Boolean(
           entities.line1?.trim() &&
             entities.landmark?.trim() &&
             entities.city?.trim() &&
@@ -1142,9 +1244,27 @@ export async function handleEvalConversationMessage(
           !validatePincodeFormat(extractedPin, nowFn()).valid
             ? extractedPin
             : null;
-        const malformedPin =
+        let malformedPin =
           invalidExtractedPin ??
           (!extractedPin ? extractMalformedPincodeCandidate(text) : null);
+
+        if (!malformedPin && !hasAllFields) {
+          const carried = await resolveCarryOverAddressEntities({
+            services,
+            tenantId,
+            conversationId,
+            awb: pre.conv.awb,
+            currentEntities: entities,
+            initialShipmentCity: shipmentCity,
+            now: nowFn(),
+          });
+          if (carried) {
+            entities = carried.entities;
+            malformedPin = carried.malformedPin;
+            hasAllFields = carried.hasAllFields;
+          }
+        }
+
         if (malformedPin) {
           replyText = localizeEvalReply(replyLanguage, "address_invalid_pin", {
             awb: pre.conv.awb,
@@ -1374,6 +1494,110 @@ export async function handleEvalConversationMessage(
     } else if (result.needsLanguageChoice) {
       replyText =
         "Please let me know your preferred language (English, Hindi, Hinglish, or Tamil).";
+    } else if (
+      Boolean(result.entities?.pincode?.trim()) &&
+      validatePincodeFormat(result.entities!.pincode!.trim(), nowFn()).valid &&
+      services.decryptMessageText
+    ) {
+      const carried = await resolveCarryOverAddressEntities({
+        services,
+        tenantId,
+        conversationId,
+        awb: pre.conv.awb,
+        currentEntities: result.entities ?? {},
+        initialShipmentCity: shipmentCity,
+        now: nowFn(),
+      });
+      if (carried && carried.usedPriorTurnCarryOver && carried.malformedPin) {
+        replyText = localizeEvalReply(replyLanguage, "address_invalid_pin", {
+          awb: pre.conv.awb,
+          pincode: carried.malformedPin,
+        });
+      } else if (
+        carried &&
+        carried.usedPriorTurnCarryOver &&
+        carried.hasAllFields &&
+        carried.entities.pincode
+      ) {
+        if (!isActionAllowedForBrand(brandConfig, "address_update")) {
+          replyText =
+            "This brand does not permit automated address updates. A support agent will review your request.";
+        } else {
+          const svc = await checkAndPersistServiceability({
+            services,
+            conversationId,
+            awb: pre.conv.awb,
+            pincode: carried.entities.pincode,
+            now: nowFn(),
+          });
+          if (!svc.ok) {
+            replyText =
+              svc.reason === "invalid_pincode"
+                ? localizeEvalReply(replyLanguage, "address_invalid_pin", {
+                    awb: pre.conv.awb,
+                    pincode: carried.entities.pincode,
+                  })
+                : svc.reason === "unserviceable"
+                  ? localizeEvalReply(replyLanguage, "address_unserviceable", {
+                      awb: pre.conv.awb,
+                      pincode: carried.entities.pincode,
+                    })
+                  : localizeEvalReply(replyLanguage, "address_check_failed", {
+                      awb: pre.conv.awb,
+                      pincode: carried.entities.pincode,
+                    });
+          } else {
+            const questionText = localizeEvalReply(
+              replyLanguage,
+              "address_confirm",
+              { awb: pre.conv.awb, pincode: carried.entities.pincode }
+            );
+            await services.store.withTransaction(async (tx) => {
+              const latestConv = await tx.loadConversation(
+                tenantId,
+                conversationId
+              );
+              if (!latestConv) return;
+              const existingActive = await tx.getActiveConfirmation(
+                tenantId,
+                conversationId
+              );
+              const nextGen = existingActive
+                ? existingActive.generation + 1
+                : 1;
+              await tx.createPendingConfirmation({
+                id: `pc:eval:${crypto.randomUUID()}`,
+                tenant_id: tenantId,
+                conversation_id: conversationId,
+                generation: nextGen,
+                action: "address_update",
+                entities: carried.entities,
+                question_text: questionText,
+                status: "active",
+                expires_at: new Date(
+                  nowFn().getTime() + 15 * 60 * 1000
+                ).toISOString(),
+              });
+              if (latestConv.state !== "AWAITING_CONFIRMATION") {
+                const next = transitionConversation(latestConv, {
+                  type: "READY_FOR_CONFIRMATION",
+                });
+                if (next.allowed) {
+                  await tx.saveConversation(
+                    { ...latestConv, ...next.record },
+                    latestConv.version
+                  );
+                }
+              }
+            });
+            replyText = questionText;
+          }
+        }
+      } else {
+        replyText = localizeEvalReply(replyLanguage, "clarify", {
+          awb: pre.conv.awb,
+        });
+      }
     } else {
       replyText = localizeEvalReply(replyLanguage, "clarify", {
         awb: pre.conv.awb,
