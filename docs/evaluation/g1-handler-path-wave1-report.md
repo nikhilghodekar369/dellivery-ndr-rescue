@@ -29,10 +29,10 @@ Prior evaluator runs short-circuited 9 keyworded invalid-PIN rows on Turn 1 and 
 
 ## 1. Key Questions Answered Directly
 
-1. **Is `96.36%` (53/55) `address_update` accuracy based on independently available TMS context?**
+1. **Is `100%` (`44/44`) valid single-shot `address_update` accuracy based on independently available TMS context?**
    - **Yes architecturally, with one explicit synthetic-fixture caveat.** Top-level `row.city` mirrors `ndr_events.jsonl`'s `address.city`, which is present on **2,000 / 2,000** pre-interaction TMS NDR events (same 10 cities). **0 / 55** customer turns state a city name.
    - **Caveat (disclosed honestly):** In `sample_conversations.jsonl`, **55 / 55** `address_update` rows have `row.city` matching the 3-digit postal pincode prefix of the new pincode (`0` cross-city moves). Cross-city precedence is therefore validated separately in `handler-path-wave1.test.ts`: when TMS city is `Mumbai` and the customer explicitly says `Pune`, `Pune` wins; when the customer omits the city in a cross-city move, `shipmentCity` falls back to `Mumbai` (documented limitation).
-   - **Without `shipmentCity` control:** `address_update` drops from **53 / 55 (96.36%)** to **9 / 55 (16.36%)** (`+44` conversations, `+80.00 pp`).
+   - **Without `shipmentCity` control:** `address_update` drops from **44 / 55 (80.00%)** (`44 / 44` valid single-shot) to **0 / 55 (0.00%)** (`+44` conversations).
 2. **Why are 15 (not 13) of 26 `rto` cases non-matching?**
    - **11 / 11 (100%)** explicit customer refusals (`"I don't want it anymore, return it"`, `"अब नहीं चाहिए, वापस ले जाइए।"`, `"Nahi chahiye ab, wapas le jao"`, `"இனி வேண்டாம், திருப்பி அனுப்புங்கள்."`) matched, persisted refusal evidence + confirmation, and dispatched `postRto` on Turn 2 `YES`.
    - **15 / 15 (100%)** ownership-dispute / `"I never ordered this"` rows (5 `en`, 4 `hi`, 3 `hinglish`, 3 `ta`) were **deliberately blocked** from auto-RTO by `evaluateExplicitRefusal()`, returning `rto_explicit_required` with 0 `activeConf` and 0 `postRto` dispatches.
@@ -41,17 +41,18 @@ Prior evaluator runs short-circuited 9 keyworded invalid-PIN rows on Turn 1 and 
    - Prior evaluator bug #2: `handleEvalConversationMessage()` returns `{ messages: [{ text }] }` — never `body.action`.
    - Fix: removed `deterministicExtractJson()` fallback entirely and decoded strictly from `handleEvalConversationMessage()`'s localized reply text + persisted store state (`conv.state`, `activeConf`, `ops`).
    - Result: `redirect` **18/18 (100%)**, `no_promise` **17/17 (100%)**, `close_politely` **16/20 (80%)**. The remaining **4** `close_politely` rows (`CONV009`, `CONV105`, `CONV159`, `CONV186`) all contain `"stop wasting my time"` and are **deliberately escalated** to `HUMAN_TAKEOVER` by `classifyStopIntent()` as ambiguous `STOP`!
-4. **What are the largest remaining causes of the 21 non-matching outcomes?**
-   - `15 / 21 (71.4%)` — `rto_ownership_dispute_blocked_by_safety_gate` (intentional safety gate).
-   - `4 / 21 (19.0%)` — `close_politely_ambiguous_stop_escalated` (intentional safety gate).
-   - `2 / 21 (9.5%)` — `address_update_unkeyed_5digit_pincode` (`CONV140`, `CONV156`: `, 40002` with no `pin`/`pincode` keyword — genuine extraction gap).
+4. **What are the largest remaining causes of the 30 non-matching outcomes?**
+   - `15 / 30 (50.0%)` — `rto_ownership_dispute_blocked_by_safety_gate` (intentional safety gate).
+   - `11 / 30 (36.7%)` — `address_update_invalid_pin_rejected_multiturn_carryover_deferred` (Turn 1 rejected `11/11 = 100%` by real handler; Turn 2 awaits deferred multi-turn draft-address persistence).
+   - `4 / 30 (13.3%)` — `close_politely_ambiguous_stop_escalated` (intentional safety gate).
+   - `0 / 30 (0.0%)` — silent extraction misses.
 5. **Does confirmation safety cover every relevant operation?**
    - **Yes.** `183 / 183 (100%)` confirmation-opportunity conversations passed with `unauthorizedBeforeConfirm: 0`.
    - Exact breakdown: `reattempt` (`97`) + `address_update` (`44`) + `prepaid` (`31`) + `rto` (`11`) = **`183`**.
    - Delta history: direct orchestrator baseline (`154`) → handler-path without `shipmentCity` (`139`: `97+31+11`) → with `shipmentCity` before RTO decryption fix (`172`: `97+31+44+0`) → after RTO decryption fix (`183`: `97+31+44+11`).
    - Advancing the mock turn clock (`+60s`/turn) also revealed and fixed a frozen-clock bug that had caused Turn 2 confirmations to be superseded by `equal_provider_timestamp`. After fixing the turn clock, `mockDispatchAttempts` rose from `15` (`opt_out` only) to **`198`** (`reattempt: 97`, `address_update: 44`, `prepaid: 31`, `rto: 11`, `opt_out: 15`) — proving every confirmed action flowed through confirmation → authorization snapshot → operation preparation → execution step.
 6. **Are all 300 cases accounted for exactly once?**
-   - **Yes:** `279 matched + 21 non-matched = 300` (`accountedExactlyOnce: true`).
+   - **Yes:** `270 matched + 30 non-matched = 300` (`accountedExactlyOnce: true`).
 
 ---
 
@@ -59,9 +60,9 @@ Prior evaluator runs short-circuited 9 keyworded invalid-PIN rows on Turn 1 and 
 
 | Metric | With Simulated TMS `shipmentCity` | Without `shipmentCity` (Control) |
 | --- | --- | --- |
-| Overall outcome accuracy | **279 / 300 (93.00%)** | 235 / 300 (78.33%) |
+| Overall outcome accuracy | **270 / 300 (90.00%)** | 226 / 300 (75.33%) |
 | `reattempt` | **97 / 97 (100%)** | 97 / 97 (100%) |
-| `address_update` | **53 / 55 (96.36%)** | 9 / 55 (16.36%) |
+| `address_update` | **44 / 55 (80.00%)** *(44/44 valid 6-digit; 11 retry deferred)* | 0 / 55 (0.00%) |
 | `prepaid` | **31 / 31 (100%)** | 31 / 31 (100%) |
 | `no_reply` | **21 / 21 (100%)** | 21 / 21 (100%) |
 | `redirect` | **18 / 18 (100%)** | 18 / 18 (100%) |
@@ -69,10 +70,10 @@ Prior evaluator runs short-circuited 9 keyworded invalid-PIN rows on Turn 1 and 
 | `opt_out` (STOP) | **15 / 15 (100%)** | 15 / 15 (100%) |
 | `close_politely` | **16 / 20 (80.00%)** *(4 ambiguous STOP escalated)* | 16 / 20 (80.00%) |
 | `rto` | **11 / 26 (42.31%)** *(11 explicit OK; 15 disputes blocked)* | 11 / 26 (42.31%) |
-| Invalid pincode rejection | **9 / 11 (81.82%)** | 9 / 11 (81.82%) |
+| Invalid pincode rejection | **11 / 11 (100.00%)** *(real handler)* | 11 / 11 (100.00%) |
 | Confirmation safety | **183 / 183 (100%)**, 0 unauthorized | 139 / 139 (100%), 0 unauthorized |
 | Ambiguous STOP escalated | **4 / 4 (100%)**, 0 opt-outs | 4 / 4 (100%) |
-| `getShipment()` calls | **46 / 300 (15.3%)** | 46 / 300 (15.3%) |
+| `getShipment()` calls | **55 / 300 (18.3%)** | 55 / 300 (18.3%) |
 | `mockDispatchAttempts` | **198** (`97+44+31+11+15`) | 154 (`97+31+11+15`) |
 | `tmsWritesExecuted` / `realHttpRequests` / `paidLlmCalls` | **0 / 0 / 0** | **0 / 0 / 0** |
 
@@ -80,10 +81,10 @@ Prior evaluator runs short-circuited 9 keyworded invalid-PIN rows on Turn 1 and 
 
 | Language | Matched / Total | Accuracy |
 | --- | --- | --- |
-| English (`en`) | 83 / 94 | 88.30% *(contains 5 RTO disputes, 4 ambiguous STOP escalations, 2 unkeyed pins)* |
-| Hinglish (`hinglish`) | 85 / 88 | 96.59% |
-| Hindi (`hi`) | 65 / 69 | 94.20% |
-| Tamil (`ta`) | 46 / 49 | 93.88% |
+| English (`en`) | 83 / 94 | 88.30% |
+| Hinglish (`hinglish`) | 79 / 88 | 89.77% |
+| Hindi (`hi`) | 63 / 69 | 91.30% |
+| Tamil (`ta`) | 45 / 49 | 91.84% |
 
 ---
 

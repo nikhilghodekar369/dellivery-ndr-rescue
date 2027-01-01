@@ -168,6 +168,11 @@ function classifyHandlerReply(replyText) {
   return null;
 }
 
+/**
+ * Fixture diagnostic heuristic ONLY — used strictly inside `auditCityProvenance()`
+ * to inspect city/pincode relationships in `sample_conversations.jsonl`.
+ * NOT an authoritative city-serviceability mapping and NEVER used in customer-action prediction.
+ */
 const PIN_PREFIX_TO_CITY = {
   "560": "Bengaluru",
   "400": "Mumbai",

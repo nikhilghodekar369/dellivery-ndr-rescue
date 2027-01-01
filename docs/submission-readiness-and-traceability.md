@@ -11,8 +11,8 @@
 | --- | --- | --- |
 | **Functional completion** | Strong core | M1, M2 poller/client, M3 deterministic multilingual flow, M5 console, G2 multi-brand, B2 Hindi/Tamil, B3 pincode all built. Voice fallback (B1) not implemented. |
 | **Evaluation accuracy** | **270 / 300 (90.00%)** raw multi-turn · **11 / 11 (100%)** invalid-PIN rejection | Zero evaluator shortcuts post-`3ebfc7b` (`44/44` valid single-shot `address_update`; `11` retry rows await deferred carry-over; `19` intentional safety blocks; `0` silent misses). `costPerVerifiedRescueInr: null` offline. Live paid LLM eval (`Stage 5D`) still blocked. |
-| **Security readiness** | Code strong / prod config open | Auth, CSRF, AEAD, logger allowlist, shared pool (`M6-B-03` closed), single-source `maskForLlmPrompt()`, gitignored secrets verified. Open on Railway: `APP_PUBLIC_ORIGIN`, `pg_stat_ssl`, Pro backups/restore drill. |
-| **Infrastructure readiness** | Single-instance ready · **CI green** | GitHub Actions **passed** on both `pull_request` (`53021644573`) and `push` (`53021638312`) at `bb07a9f`. Railway serving `492f3dc` (auto-deploy enabled on `main`). Multi-replica needs shared TMS rate limiter & login throttle. |
+| **Security readiness** | Code strong / prod config open | Auth, CSRF, AEAD, logger allowlist, shared pool (`M6-B-03` closed), gitignored secrets verified. Standalone masking regexes remain in `extractor.ts` for bare Node ESM compatibility (consolidation deferred). Open on Railway: `APP_PUBLIC_ORIGIN`, `pg_stat_ssl`, Pro backups/restore drill. |
+| **Infrastructure readiness** | Single-instance ready · **CI green** | GitHub Actions **passed** on both `pull_request` (`53090424179`) and `push` (`53090420140`) at `9389729`. Railway serving `492f3dc` (auto-deploy enabled on `main`). Multi-replica needs shared TMS rate limiter & login throttle. |
 | **Integration readiness** | Sandbox partial | All 5 TMS writes tested earlier against sandbox; **causal read-back verification (`M4`) remains blocked** because sandbox `GET /v1/shipments/{awb}` lacks `operation_id` / `idempotency_key` / `source_version`. Offline causal profile (`1b0298d`) ready. Live WhatsApp/SMS webhook inactive. |
 | **Demonstration readiness** | Ready (offline + console) | Live M5 console walkthrough completed; 5-minute demo script in [demo-script.md](./demo-script.md); dual-mode G1 handler-path JSON + report ready. |
 
@@ -32,17 +32,17 @@ Status labels used strictly:
 | **M1** | Discovery note (problem, RTO cost, users, metrics, risks) | **Implemented and verified** | [discovery.md](./discovery.md) |
 | **M2.1** | TMS auth, 28 req/min cap, `429`/`5xx` retries, `Idempotency-Key` | **Implemented and verified** *(single-instance)* | `src/lib/tms/client.ts`, `client.test.ts` (multi-replica needs shared limiter) |
 | **M2.2** | Durable NDR poller, pagination recovery, monotonic `lease_token` fencing | **Implemented and verified** | `ndr-poller.ts`, `migrations/004–005`, PG16 `10/10 PASS` |
-| **M3.1** | Multilingual deterministic agent (`en`, `hi`, `hinglish`, `ta`), STOP, `no_promise`, `redirect`, `close_politely` | **Implemented and verified** | `extractor.ts`, `orchestrator.ts`, `m32-regressions.test.ts`, `handler-path-wave1.test.ts` (minor Hinglish token drift documented) |
+| **M3.1** | Multilingual deterministic agent (`en`, `hi`, `hinglish`, `ta`), STOP, `no_promise`, `redirect`, `close_politely` | **Implemented and verified** | `extractor.ts`, `orchestrator.ts`, `m32-regressions.test.ts`, `handler-path-wave1.test.ts` (shared `detectLanguageFromText()` fixed in `3ebfc7b`) |
 | **M3.2** | Live third-party LLM multilingual extraction | **Blocked by external dependency** | `OpenAiCompatibleProvider` + `run-stage5d-llm-matrix.mjs` dry-run; live Gemini hit `503` spike; paid calls not authorized |
 | **M4.1** | Action preparation, confirmation persistence, refusal/serviceability gates, execution worker | **Implemented and verified** | `action-preparation.ts`, `tms-execution-worker.ts`, G1 handler-path `183/183` confirm-safe & `198` mock dispatches |
 | **M4.2** | Causal write-back verification (`verified_applied`) | **Blocked by external dependency** | Offline causal correlation profile merged (`1b0298d`); sandbox lacks correlation/version fields so live writes remain `state_matches_unattributed` |
 | **M5** | Operations Console (auth, KPIs, queue, masked detail, human takeover) | **Implemented and verified** | `auth.ts`, `read-repository.ts`, `src/app/page.tsx`, live walkthrough approved at `313cbd1` |
 | **M6** | Security, PII masking, AEAD, logging, TLS, backups | **Partially implemented** | Code controls verified (`M6-A`, `M6-B-03`, `M6-C-04`); Railway `APP_PUBLIC_ORIGIN`, `pg_stat_ssl`, backups & key-rotation drill remain open |
-| **G1** | Representative 300-row evaluation harness & report | **Implemented but not fully verified** | Official fixture handler-path eval `279/300` (`93.00%`) offline; live LLM eval & cross-city fixture rows still open |
+| **G1** | Representative 300-row evaluation harness & report | **Implemented but not fully verified** | Official fixture handler-path eval **`270/300` (`90.00%`)** offline (`11/11` invalid-PIN rejection, `44/44` valid single-shot `address_update`); live LLM eval & cross-city fixture rows still open |
 | **G2** | Per-brand configuration & TX2 locked policy enforcement | **Implemented and verified** | `brand-config.ts`, `migrations/003`, PG16 concurrency `4/4 PASS`, approved at `a43b683` |
 | **B1** | Outbound voice fallback | **Not implemented** | See feasibility summary in Section 3 |
-| **B2** | Hindi & Tamil native-script support | **Implemented and verified** | Live Railway replies + G1 fixture (`hi: 65/69 = 94.20%`, `ta: 46/49 = 93.88%`) + `handler-path-wave1.test.ts` |
-| **B3** | Pincode serviceability validation & negative gate | **Implemented and verified** | Live `110001` rejection & `500034` acceptance + G1 (`9/11` invalid-pin) + `handler-path-wave1.test.ts` |
+| **B2** | Hindi & Tamil native-script support | **Implemented and verified** | Live Railway replies + G1 fixture (`hi: 63/69 = 91.30%`, `ta: 45/49 = 91.84%`) + `handler-path-wave1.test.ts` |
+| **B3** | Pincode serviceability validation & negative gate | **Implemented and verified** | Live `110001` rejection & `500034` acceptance + G1 (`11/11` invalid-PIN rejection) + `handler-path-wave1.test.ts` |
 
 ---
 
