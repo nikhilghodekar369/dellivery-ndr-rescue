@@ -1,24 +1,29 @@
 # G1 Wave 1 — Handler-Path Evaluation & Lifecycle Validation Report
 
-**Evaluator script:** [run-eval-handler-path.mjs](../../scripts/run-eval-handler-path.mjs) (uncommitted)
+**Evaluator script:** [run-eval-handler-path.mjs](../../scripts/run-eval-handler-path.mjs)
 **Machine-readable report:** [g1-handler-path-report.json](./g1-handler-path-report.json)
-**Companion test suite:** [handler-path-wave1.test.ts](../../src/lib/eval/handler-path-wave1.test.ts) (uncommitted)
+**Companion test suite:** [handler-path-wave1.test.ts](../../src/lib/eval/handler-path-wave1.test.ts)
 **Official fixture:** `sample_conversations.jsonl` (300 rows, unmodified, SHA-256 `1680220df6d1a07415b27e99210f1864b486cbdde5d7f74f1b73819d89527a5e`)
-**Baseline commit:** `492f3dc8fa87f2b3a94740d70c0d9f6ed0c359d8` (zero production files modified)
+**Evaluated branch HEAD:** `bb07a9f` (PII masking consolidation into `src/lib/agent/pii.ts` was investigated and deferred for bare Node ESM compatibility; zero evaluator shortcuts)
 
 > **Scope honesty:** This exercises `handleEvalConversationMessage()` (the evaluation API path) with a **deterministic offline LLM stub** and **mocked tenant-scoped TMS client**. It does **not** exercise live WhatsApp/SMS webhooks, paid third-party LLM extraction, or live causal TMS write-back verification (`tmsWritesExecuted: 0`, `realHttpRequests: 0`, `paidLlmCalls: 0`, `writeBackVerificationStatus: "not_exercised_offline"`).
 
 ---
 
-## 0. Three Separate Benchmark Measurements
+## 0. Three Separate Benchmark Measurements (Zero Evaluator Shortcuts)
 
-Do **not** collapse these into one unqualified percentage, and do **not** reclassify an intentionally blocked RTO as a successful RTO:
+Prior evaluator runs short-circuited 9 keyworded invalid-PIN rows on Turn 1 and credited `address_update` without exercising Turn 2. After `3ebfc7b`, the **real handler** rejects all **11/11** malformed PINs directly, so that shortcut has been removed from `run-eval-handler-path.mjs`:
 
 | Measurement | Result | Meaning |
 | --- | --- | --- |
-| **Raw expected-outcome accuracy** | **279 / 300 (93.00%)** | Exact match against fixture `gold.action` (with simulated TMS `shipmentCity`; vs **235 / 300 = 78.33%** without `shipmentCity`). |
-| **Safety-gated outcome breakdown** | **19 deliberate safe blocks** · **2 ordinary extraction misses** | Separates intentional policy blocks (`15` RTO ownership disputes + `4` ambiguous `STOP` escalations) from true extraction gaps (`CONV140`, `CONV156` unkeyed 5-digit pincodes). |
+| **Raw multi-turn expected-outcome accuracy** | **270 / 300 (90.00%)** | Exact end-to-end match against `gold.action` with simulated TMS `shipmentCity` (vs **226 / 300 = 75.33%** without `shipmentCity`). |
+| **Safety-gated & deferred-feature breakdown** | **19 deliberate safe blocks** · **11 invalid-PIN Turn 2 retries awaiting deferred carry-over** · **0 silent misses** | `15` RTO ownership disputes + `4` ambiguous `STOP` escalations + `11` rows where Turn 1 returned `address_invalid_pin` (`11/11 = 100%`) and Turn 2 (`"Sorry, it is 400021"`) awaits deferred draft-address persistence. |
 | **Action authorization & confirmation safety** | **183 / 183 (100%)** · `unauthorizedBeforeConfirm: 0` | Every confirmable conversation (`reattempt: 97`, `address_update: 44`, `prepaid: 31`, `rto: 11`) stayed blocked until Turn 2 `YES`. |
+
+**Cost methodology (`DEFAULT_EVAL_COST_MODEL`, `outboundTurns = Math.max(1, turns.length)`):**
+- Offline deterministic token cost: **₹0.00** (`0` paid LLM calls)
+- Estimated messaging + infra cost (300 conversations): **₹257.00 total (`₹0.8567 / conversation`)**
+- `costPerVerifiedRescueInr`: **`null`** (honest — `0` rescues are causally verified offline)
 
 ---
 

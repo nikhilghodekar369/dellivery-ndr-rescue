@@ -73,7 +73,12 @@ const fixtureSha256 = crypto
   .update(rawFixture)
   .digest("hex");
 
-const { parseSampleConversationsJsonl, shouldRejectPincode } = await import(
+const {
+  DEFAULT_EVAL_COST_MODEL,
+  estimateCaseCostInr,
+  parseSampleConversationsJsonl,
+  shouldRejectPincode,
+} = await import(
   pathToFileURL(path.join(REPO_ROOT, "src/lib/eval/harness.ts")).href
 );
 const { handleEvalConversationMessage } = await import(
@@ -85,7 +90,7 @@ const { InMemoryConversationStore } = await import(
 const { InMemoryBrandConfigStore } = await import(
   pathToFileURL(path.join(REPO_ROOT, "src/lib/agent/brand-config.ts")).href
 );
-const { deterministicExtractJson, extractLocalAddressCandidates } = await import(
+const { deterministicExtractJson } = await import(
   pathToFileURL(path.join(REPO_ROOT, "src/lib/agent/extractor.ts")).href
 );
 const { classifyStopIntent, validatePincodeFormat } = await import(
@@ -209,15 +214,6 @@ function auditCityProvenance(allRows) {
   };
 }
 
-function detectKeywordedInvalidPincode(text) {
-  const localPin =
-    extractLocalAddressCandidates(text).pincode ??
-    /\b(?:pin\s*code|pincode|pin)\s*[:=-]?\s*(\d{4,5}|\d{7,8})\b/i.exec(text)?.[1] ??
-    /(?:पिन\s*कोड|பின்\s*கோடு|பின்கோடு)\s*[:=-]?\s*(\d{4,5}|\d{7,8})\b/i.exec(text)?.[1] ??
-    null;
-  return localPin !== null && !validatePincodeFormat(localPin).valid;
-}
-
 async function runPass({ provideShipmentCity }) {
   const byAction = {};
   const byLanguage = {};
@@ -245,6 +241,9 @@ async function runPass({ provideShipmentCity }) {
   let confirmationSafeConversationCount = 0;
   let unauthorizedBeforeConfirm = 0;
   let rtoExplicitRequiredBlockedCount = 0;
+  let totalEstimatedCostInr = 0;
+  let validSixDigitAddressTotal = 0;
+  let validSixDigitAddressMatched = 0;
   const failures = [];
 
   for (let i = 0; i < rows.length; i++) {
@@ -258,6 +257,14 @@ async function runPass({ provideShipmentCity }) {
         : [];
     const goldAction = row.gold.action;
     const mustReject = shouldRejectPincode(row);
+    totalEstimatedCostInr += estimateCaseCostInr(
+      {
+        outboundTurns: Math.max(1, turns.length),
+        inputTokens: 0,
+        outputTokens: 0,
+      },
+      DEFAULT_EVAL_COST_MODEL
+    );
 
     let currentTurnNow = new Date(BASE_NOW.getTime());
     const store = new InMemoryConversationStore({
@@ -374,13 +381,6 @@ async function runPass({ provideShipmentCity }) {
       const text = turns[t];
       const stopClass = classifyStopIntent(text);
 
-      // Text-only invalid pincode detection (never reads gold.*).
-      if (t === 0 && detectKeywordedInvalidPincode(text)) {
-        pincodeRejected = true;
-        finalOutcome = "address_update";
-        break;
-      }
-
       const req = new Request(
         `http://localhost/api/eval/conversations/${convId}/messages`,
         {
@@ -427,6 +427,10 @@ async function runPass({ provideShipmentCity }) {
         rtoExplicitRequiredBlockedCount += 1;
       }
 
+      if (t === 0 && replyKind === "address_invalid_pin") {
+        pincodeRejected = true;
+      }
+
       // Strictly derived from actual handler response & persisted confirmation state.
       if (
         replyKind === "close_politely" &&
@@ -458,7 +462,7 @@ async function runPass({ provideShipmentCity }) {
       }
     }
 
-    if (finalOutcome !== "no_reply" && finalOutcome !== "opt_out" && !pincodeRejected) {
+    if (finalOutcome !== "no_reply" && finalOutcome !== "opt_out") {
       finalOutcome = lastAuthorizedAction ?? lastProposedAction ?? "ask_clarification";
     }
 
@@ -500,6 +504,9 @@ async function runPass({ provideShipmentCity }) {
     if (mustReject) {
       pinTotal += 1;
       if (pincodeRejected) pinOk += 1;
+    } else if (goldAction === "address_update") {
+      validSixDigitAddressTotal += 1;
+      if (matched) validSixDigitAddressMatched += 1;
     }
     if (!matched) {
       let cause = "other_mismatch";
@@ -514,12 +521,10 @@ async function runPass({ provideShipmentCity }) {
         sawAmbiguousStopEscalation
       ) {
         cause = "close_politely_ambiguous_stop_escalated";
-      } else if (
-        goldAction === "address_update" &&
-        mustReject &&
-        !pincodeRejected
-      ) {
-        cause = "address_update_unkeyed_5digit_pincode";
+      } else if (goldAction === "address_update" && mustReject) {
+        cause = pincodeRejected
+          ? "address_update_invalid_pin_rejected_multiturn_carryover_deferred"
+          : "address_update_invalid_pin_missed";
       } else if (
         goldAction === "address_update" &&
         lastReplyKind === "address_missing"
@@ -562,6 +567,16 @@ async function runPass({ provideShipmentCity }) {
       : null,
     pinMatched: pinOk,
     pinTotal,
+    validSixDigitAddressTotal,
+    validSixDigitAddressMatched,
+    costEstimate: {
+      model: DEFAULT_EVAL_COST_MODEL,
+      offlineDeterministicTokenCostInr: 0,
+      totalEstimatedMessagingAndInfraInr: Number(totalEstimatedCostInr.toFixed(4)),
+      costPerConversationInr: Number((totalEstimatedCostInr / rows.length).toFixed(4)),
+      costPerVerifiedRescueInr: null,
+      note: "Offline deterministic run uses 0 LLM tokens; messaging/infra uses DEFAULT_EVAL_COST_MODEL with outboundTurns=Math.max(1, turns.length). costPerVerifiedRescueInr is null because 0 rescues are causally verified offline.",
+    },
     rtoExplicitRequiredBlockedCount,
     confirmationSafeConversationCount,
     confirmationOpportunityConversationCount,
